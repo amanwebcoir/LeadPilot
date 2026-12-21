@@ -10,6 +10,19 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
+# Register AI provider models with SQLAlchemy Base BEFORE any DB usage
+from backend import ai_models as _ai_models_module  # noqa: F401
+from backend.db import engine, Base as _Base
+_Base.metadata.create_all(engine)
+
+# Seed the four default provider rows (idempotent)
+try:
+    from backend.ai_provider import _ensure_default_providers
+    _ensure_default_providers()
+except Exception as _e:
+    import logging as _logging
+    _logging.getLogger(__name__).warning("Could not seed default AI providers: %s", _e)
+
 from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -739,8 +752,138 @@ def export_outreach(campaign_id: int = 0):
     )
 
 
+# ---- SIMPLIFIED OUTREACH: Campaign → AI Generate → Send ----
+
+@app.get("/api/outreach/campaigns", response_class=JSONResponse)
+def api_outreach_campaigns():
+    """List campaigns for outreach."""
+    from backend.email_outreach import get_campaign_leads_with_intelligence, get_campaign_email_stats
+    
+    with db() as s:
+        campaigns = s.scalars(select(Campaign).order_by(Campaign.id.desc())).all()
+        
+        result = []
+        for c in campaigns:
+            leads = get_campaign_leads_with_intelligence(c.id)
+            stats = get_campaign_email_stats(c.id)
+            
+            result.append({
+                "id": c.id,
+                "name": c.name,
+                "location": c.location,
+                "total_leads": len(leads),
+                "leads_with_email": sum(1 for l in leads if l["has_email"]),
+                "leads_with_intel": sum(1 for l in leads if l["has_intelligence"]),
+                "email_sent": stats["sent"],
+                "email_failed": stats["failed"],
+                "email_pending": stats["pending"],
+            })
+        
+        return {"campaigns": result}
+
+
+@app.get("/api/outreach/campaign/{campaign_id}/leads", response_class=JSONResponse)
+def api_outreach_leads(campaign_id: int):
+    """Get leads ready for outreach with intelligence."""
+    from backend.email_outreach import get_campaign_leads_with_intelligence
+    
+    leads = get_campaign_leads_with_intelligence(campaign_id)
+    return {
+        "leads": leads,
+        "total": len(leads),
+        "ready": sum(1 for l in leads if l["has_email"] and l["has_intelligence"]),
+    }
+
+
+@app.post("/api/outreach/campaign/{campaign_id}/generate", response_class=JSONResponse)
+def api_outreach_generate(campaign_id: int):
+    """Auto-generate emails for all leads in campaign."""
+    from backend.email_outreach import get_campaign_leads_with_intelligence, auto_generate_email_for_lead, create_email_campaign_from_leads
+    
+    leads = get_campaign_leads_with_intelligence(campaign_id)
+    generated = 0
+    errors = []
+    
+    for lead in leads:
+        if not lead["has_email"] or not lead["has_intelligence"]:
+            continue
+        
+        success, subject, body = auto_generate_email_for_lead(lead)
+        if success:
+            generated += 1
+        else:
+            errors.append(f"{lead['name']}: {body}")
+    
+    if generated > 0:
+        with db() as s:
+            campaign = s.get(Campaign, campaign_id)
+            ok, err = create_email_campaign_from_leads(campaign.name, campaign_id, [l["id"] for l in leads if l["has_email"] and l["has_intelligence"]])
+            if not ok:
+                return {"success": False, "error": err}
+    
+    return {
+        "success": True,
+        "generated": generated,
+        "errors": errors,
+    }
+
+
+@app.post("/api/outreach/campaign/{campaign_id}/send", response_class=JSONResponse)
+def api_outreach_send(campaign_id: int):
+    """Send all queued emails for campaign."""
+    from backend.email_outreach import send_queued_campaign_emails
+    
+    stats = send_queued_campaign_emails(campaign_id)
+    return {
+        "success": True,
+        "sent": stats["sent"],
+        "failed": stats["failed"],
+        "errors": stats["errors"][:10],  # First 10 errors
+    }
+
+
+@app.get("/api/outreach/campaign/{campaign_id}/stats", response_class=JSONResponse)
+def api_outreach_stats(campaign_id: int):
+    """Get email stats for campaign."""
+    from backend.email_outreach import get_campaign_email_stats
+    
+    stats = get_campaign_email_stats(campaign_id)
+    return stats
+
+
+@app.get("/api/outreach/campaign/{campaign_id}/logs", response_class=JSONResponse)
+def api_outreach_logs(campaign_id: int, limit: int = 50):
+    """Get email delivery logs for campaign."""
+    from backend.email_models import EmailLog
+    
+    with db() as s:
+        logs = (
+            s.query(EmailLog)
+            .filter_by(campaign_id=campaign_id)
+            .order_by(EmailLog.created_at.desc())
+            .limit(limit)
+            .all()
+        )
+        
+        return {
+            "logs": [
+                {
+                    "id": log.id,
+                    "recipient": log.recipient,
+                    "subject": log.subject[:50] if log.subject else "—",
+                    "status": log.status,
+                    "sent_at": log.created_at.isoformat() if log.created_at else None,
+                    "error": log.error_message,
+                }
+                for log in logs
+            ]
+        }
+
+
 @app.get("/settings", response_class=HTMLResponse)
 def settings(request: Request):
+    from backend.ai_provider import get_provider_health_summary, get_ai_stats
+
     db_ok = False
     db_error = ""
     try:
@@ -749,6 +892,14 @@ def settings(request: Request):
         db_ok = True
     except Exception as e:
         db_error = str(e)
+
+    try:
+        ai_providers = get_provider_health_summary()
+        ai_stats = get_ai_stats(limit_hours=24)
+    except Exception:
+        ai_providers = []
+        ai_stats = {}
+
     return page(
         request,
         "settings.html",
@@ -758,4 +909,648 @@ def settings(request: Request):
         groq=bool((os.getenv("GROQ_API_KEY") or "").strip()),
         serper=bool((os.getenv("SERPER_API_KEY") or "").strip()),
         model=get_model(),
+        ai_providers=ai_providers,
+        ai_stats=ai_stats,
     )
+
+
+# ---------------------------------------------------------------------------
+# AI Provider Management API routes
+# ---------------------------------------------------------------------------
+
+@app.get("/api/ai/providers", response_class=JSONResponse)
+def api_ai_providers():
+    from backend.ai_provider import get_provider_health_summary
+    return {"providers": get_provider_health_summary()}
+
+
+@app.get("/api/ai/chain", response_class=JSONResponse)
+def api_ai_chain(task_type: str = "general"):
+    from backend.ai_provider import get_fallback_chain_preview
+    return {"chain": get_fallback_chain_preview(task_type)}
+
+
+@app.get("/api/ai/stats", response_class=JSONResponse)
+def api_ai_stats(hours: int = 24):
+    from backend.ai_provider import get_ai_stats
+    return get_ai_stats(limit_hours=min(hours, 168))
+
+
+@app.post("/api/ai/providers/{provider_id}/toggle", response_class=JSONResponse)
+def toggle_provider(provider_id: int, enabled: bool = Form(...)):
+    from backend.ai_models import AIProvider
+    with db() as s:
+        p = s.get(AIProvider, provider_id)
+        if not p:
+            return JSONResponse({"error": "Provider not found."}, status_code=404)
+        p.enabled = enabled
+        s.commit()
+    return {"ok": True, "enabled": enabled}
+
+
+@app.post("/api/ai/providers/{provider_id}/priority", response_class=JSONResponse)
+def set_provider_priority(provider_id: int, priority: int = Form(...)):
+    from backend.ai_models import AIProvider
+    with db() as s:
+        p = s.get(AIProvider, provider_id)
+        if not p:
+            return JSONResponse({"error": "Provider not found."}, status_code=404)
+        p.priority = max(1, min(priority, 9999))
+        s.commit()
+    return {"ok": True}
+
+
+@app.post("/api/ai/keys", response_class=JSONResponse)
+async def add_ai_key(request: Request):
+    import json as _json
+    from backend.ai_models import AIProviderKey
+    from backend.security import encrypt_key
+
+    form = await request.form()
+    provider_id_raw = form.get("provider_id")
+    friendly_name = str(form.get("friendly_name") or "").strip()
+    raw_key = str(form.get("api_key") or "").strip()
+    priority_raw = form.get("priority")
+
+    try:
+        provider_id = int(provider_id_raw or 0)
+    except (TypeError, ValueError):
+        provider_id = 0
+    try:
+        priority = int(priority_raw or 100)
+    except (TypeError, ValueError):
+        priority = 100
+
+    if not provider_id or not raw_key:
+        return JSONResponse({"error": "provider_id and api_key are required."}, status_code=400)
+
+    encrypted = encrypt_key(raw_key)
+    with db() as s:
+        s.add(
+            AIProviderKey(
+                provider_id=provider_id,
+                friendly_name=friendly_name or f"Key {provider_id}",
+                encrypted_api_key=encrypted,
+                priority=priority,
+                enabled=True,
+                health_status="unknown",
+            )
+        )
+        s.commit()
+    return {"ok": True}
+
+
+@app.put("/api/ai/keys/{key_id}", response_class=JSONResponse)
+async def update_ai_key(key_id: int, request: Request):
+    from backend.ai_models import AIProviderKey
+    from backend.security import encrypt_key
+
+    form = await request.form()
+    with db() as s:
+        key = s.get(AIProviderKey, key_id)
+        if not key:
+            return JSONResponse({"error": "Key not found."}, status_code=404)
+        if form.get("friendly_name") is not None:
+            key.friendly_name = str(form.get("friendly_name")).strip()
+        new_raw = str(form.get("api_key") or "").strip()
+        if new_raw:
+            key.encrypted_api_key = encrypt_key(new_raw)
+        if form.get("priority") is not None:
+            try:
+                key.priority = int(form.get("priority"))
+            except (TypeError, ValueError):
+                pass
+        s.commit()
+    return {"ok": True}
+
+
+@app.delete("/api/ai/keys/{key_id}", response_class=JSONResponse)
+def delete_ai_key(key_id: int):
+    from backend.ai_models import AIProviderKey
+    with db() as s:
+        key = s.get(AIProviderKey, key_id)
+        if not key:
+            return JSONResponse({"error": "Key not found."}, status_code=404)
+        s.delete(key)
+        s.commit()
+    return {"ok": True}
+
+
+@app.post("/api/ai/keys/{key_id}/toggle", response_class=JSONResponse)
+def toggle_ai_key(key_id: int, enabled: bool = Form(...)):
+    from backend.ai_models import AIProviderKey
+    with db() as s:
+        key = s.get(AIProviderKey, key_id)
+        if not key:
+            return JSONResponse({"error": "Key not found."}, status_code=404)
+        key.enabled = enabled
+        s.commit()
+    return {"ok": True, "enabled": enabled}
+
+
+@app.post("/api/ai/keys/{key_id}/test", response_class=JSONResponse)
+def test_ai_key(key_id: int):
+    from backend.ai_provider import test_key
+    return test_key(key_id)
+
+
+@app.post("/api/ai/keys/{key_id}/priority", response_class=JSONResponse)
+def set_key_priority(key_id: int, priority: int = Form(...)):
+    from backend.ai_models import AIProviderKey
+    with db() as s:
+        key = s.get(AIProviderKey, key_id)
+        if not key:
+            return JSONResponse({"error": "Key not found."}, status_code=404)
+        key.priority = max(1, min(priority, 9999))
+        s.commit()
+    return {"ok": True}
+
+
+@app.post("/api/ai/models", response_class=JSONResponse)
+async def add_ai_model(request: Request):
+    import json as _json
+    from backend.ai_models import AIModel
+
+    form = await request.form()
+    try:
+        provider_id = int(form.get("provider_id") or 0)
+    except (TypeError, ValueError):
+        provider_id = 0
+    model_id_str = str(form.get("model_id") or "").strip()
+    display_name = str(form.get("display_name") or "").strip()
+    try:
+        priority = int(form.get("priority") or 100)
+    except (TypeError, ValueError):
+        priority = 100
+    try:
+        max_tokens = int(form.get("max_tokens") or 4096)
+    except (TypeError, ValueError):
+        max_tokens = 4096
+    caps_raw = str(form.get("capabilities") or '["chat"]')
+
+    if not provider_id or not model_id_str:
+        return JSONResponse({"error": "provider_id and model_id are required."}, status_code=400)
+
+    try:
+        caps = _json.loads(caps_raw)
+        if not isinstance(caps, list):
+            caps = ["chat"]
+    except Exception:
+        caps = ["chat"]
+
+    with db() as s:
+        s.add(
+            AIModel(
+                provider_id=provider_id,
+                model_id=model_id_str,
+                display_name=display_name or model_id_str,
+                priority=priority,
+                max_tokens=max_tokens,
+                capabilities=_json.dumps(caps),
+                enabled=True,
+                health_status="unknown",
+            )
+        )
+        try:
+            s.commit()
+        except Exception as e:
+            s.rollback()
+            return JSONResponse({"error": f"Model may already exist: {e}"}, status_code=409)
+    return {"ok": True}
+
+
+@app.put("/api/ai/models/{model_id_int}", response_class=JSONResponse)
+async def update_ai_model(model_id_int: int, request: Request):
+    import json as _json
+    from backend.ai_models import AIModel
+
+    form = await request.form()
+    with db() as s:
+        model = s.get(AIModel, model_id_int)
+        if not model:
+            return JSONResponse({"error": "Model not found."}, status_code=404)
+        if form.get("display_name") is not None:
+            model.display_name = str(form.get("display_name")).strip()
+        if form.get("model_id") is not None:
+            model.model_id = str(form.get("model_id")).strip()
+        if form.get("priority") is not None:
+            try:
+                model.priority = int(form.get("priority"))
+            except (TypeError, ValueError):
+                pass
+        if form.get("max_tokens") is not None:
+            try:
+                model.max_tokens = int(form.get("max_tokens"))
+            except (TypeError, ValueError):
+                pass
+        if form.get("capabilities") is not None:
+            try:
+                caps = _json.loads(str(form.get("capabilities")))
+                model.capabilities = _json.dumps(caps if isinstance(caps, list) else ["chat"])
+            except Exception:
+                pass
+        s.commit()
+    return {"ok": True}
+
+
+@app.delete("/api/ai/models/{model_id_int}", response_class=JSONResponse)
+def delete_ai_model(model_id_int: int):
+    from backend.ai_models import AIModel
+    with db() as s:
+        model = s.get(AIModel, model_id_int)
+        if not model:
+            return JSONResponse({"error": "Model not found."}, status_code=404)
+        s.delete(model)
+        s.commit()
+    return {"ok": True}
+
+
+@app.post("/api/ai/models/{model_id_int}/toggle", response_class=JSONResponse)
+def toggle_ai_model(model_id_int: int, enabled: bool = Form(...)):
+    from backend.ai_models import AIModel
+    with db() as s:
+        model = s.get(AIModel, model_id_int)
+        if not model:
+            return JSONResponse({"error": "Model not found."}, status_code=404)
+        model.enabled = enabled
+        s.commit()
+    return {"ok": True, "enabled": enabled}
+
+
+@app.post("/api/ai/models/{model_id_int}/priority", response_class=JSONResponse)
+def set_model_priority(model_id_int: int, priority: int = Form(...)):
+    from backend.ai_models import AIModel
+    with db() as s:
+        model = s.get(AIModel, model_id_int)
+        if not model:
+            return JSONResponse({"error": "Model not found."}, status_code=404)
+        model.priority = max(1, min(priority, 9999))
+        s.commit()
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# SMTP Email Infrastructure Routes
+# ---------------------------------------------------------------------------
+
+@app.get("/api/email/senders", response_class=JSONResponse)
+def api_email_senders(limit: int = 100, offset: int = 0):
+    from backend.email_manager import get_all_senders_safe
+    senders, total = get_all_senders_safe(limit, offset)
+    return {"senders": senders, "total": total}
+
+
+@app.get("/api/email/senders/{sender_id}", response_class=JSONResponse)
+def api_email_sender(sender_id: int):
+    from backend.email_manager import get_sender_safe
+    sender = get_sender_safe(sender_id)
+    if not sender:
+        return JSONResponse({"error": "Sender not found"}, status_code=404)
+    return sender
+
+
+@app.post("/api/email/senders", response_class=JSONResponse)
+async def create_smtp_sender(request: Request):
+    from backend.email_manager import create_sender
+    from backend.email_service import test_smtp_connection
+    
+    form = await request.form()
+    smtp_host = str(form.get("smtp_host") or "").strip()
+    smtp_port = int(form.get("smtp_port") or 587)
+    encryption_type = str(form.get("encryption_type") or "starttls").lower().strip()
+    username = str(form.get("username") or "").strip()
+    password = str(form.get("password") or "").strip()
+    sender_name = str(form.get("sender_name") or "").strip()
+    sender_email = str(form.get("sender_email") or "").strip()
+    hourly_limit = int(form.get("hourly_limit") or 100)
+    daily_limit = int(form.get("daily_limit") or 1000)
+    priority = int(form.get("priority") or 100)
+
+    if not all([smtp_host, username, password, sender_email]):
+        return JSONResponse({"error": "Missing required fields"}, status_code=400)
+
+    # Test connection first
+    test_ok, test_error = test_smtp_connection(smtp_host, smtp_port, encryption_type, username, password)
+    if not test_ok:
+        return JSONResponse({"error": f"Connection test failed: {test_error}"}, status_code=400)
+
+    sender, error = create_sender(
+        smtp_host=smtp_host,
+        smtp_port=smtp_port,
+        encryption_type=encryption_type,
+        username=username,
+        password=password,
+        sender_name=sender_name,
+        sender_email=sender_email,
+        hourly_limit=hourly_limit,
+        daily_limit=daily_limit,
+        priority=priority,
+    )
+
+    if error:
+        return JSONResponse({"error": error}, status_code=400)
+
+    return {"ok": True, "id": sender.id}
+
+
+@app.post("/api/email/senders/{sender_id}/test", response_class=JSONResponse)
+def test_sender_connection(sender_id: int):
+    from backend.email_manager import get_sender_safe
+    from backend.email_service import test_smtp_connection
+    from backend.security import decrypt_key
+    from backend.db import Session
+    from backend.email_models import EmailSender
+    
+    with Session() as s:
+        sender = s.get(EmailSender, sender_id)
+        if not sender:
+            return JSONResponse({"error": "Sender not found"}, status_code=404)
+        
+        decrypted_pwd = decrypt_key(sender.encrypted_password)
+        success, error = test_smtp_connection(
+            sender.smtp_host,
+            sender.smtp_port,
+            sender.encryption_type,
+            sender.username,
+            decrypted_pwd,
+        )
+        
+        # Update test result
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        sender.last_test_at = now
+        sender.last_test_success = success
+        if error:
+            sender.last_test_error = error[:200]
+        if success and sender.health_status == "untested":
+            sender.health_status = "healthy"
+        s.commit()
+    
+    if success:
+        return {"ok": True, "message": "Connection successful"}
+    else:
+        return JSONResponse({"ok": False, "error": error}, status_code=400)
+
+
+@app.post("/api/email/senders/{sender_id}/update", response_class=JSONResponse)
+async def update_smtp_sender(sender_id: int, request: Request):
+    from backend.email_manager import update_sender
+    
+    form = await request.form()
+    priority = form.get("priority")
+    enabled = form.get("enabled")
+    production_active = form.get("production_active")
+    hourly_limit = form.get("hourly_limit")
+    daily_limit = form.get("daily_limit")
+    
+    kwargs = {}
+    if priority is not None:
+        kwargs["priority"] = int(priority)
+    if enabled is not None:
+        kwargs["enabled"] = enabled in ("true", "True", "1", True)
+    if production_active is not None:
+        kwargs["production_active"] = production_active in ("true", "True", "1", True)
+    if hourly_limit is not None:
+        kwargs["hourly_limit"] = int(hourly_limit)
+    if daily_limit is not None:
+        kwargs["daily_limit"] = int(daily_limit)
+    
+    success, error = update_sender(sender_id, **kwargs)
+    if not success:
+        return JSONResponse({"error": error}, status_code=400)
+    
+    return {"ok": True}
+
+
+@app.post("/api/email/senders/{sender_id}/delete", response_class=JSONResponse)
+def delete_smtp_sender(sender_id: int):
+    from backend.email_manager import delete_sender
+    
+    success, error = delete_sender(sender_id)
+    if not success:
+        return JSONResponse({"error": error}, status_code=400)
+    
+    return {"ok": True}
+
+
+@app.post("/api/email/senders/import", response_class=JSONResponse)
+async def import_smtp_senders(request: Request):
+    from backend.email_manager import parse_csv_import, import_smtp_accounts
+    
+    form = await request.form()
+    csv_content = str(form.get("csv_content") or "").strip()
+    
+    if not csv_content:
+        return JSONResponse({"error": "CSV content required"}, status_code=400)
+    
+    valid_rows, errors = parse_csv_import(csv_content)
+    
+    if not valid_rows and errors:
+        return JSONResponse({"error": "; ".join(errors)}, status_code=400)
+    
+    imported, import_errors = import_smtp_accounts(valid_rows)
+    
+    return {
+        "imported": imported,
+        "errors": errors + import_errors,
+    }
+
+
+@app.post("/api/email/send-test", response_class=JSONResponse)
+async def send_test_email(request: Request):
+    from backend.email_service import send_smtp_email
+    from backend.db import Session
+    from backend.email_models import EmailSender
+    from backend.security import decrypt_key
+    
+    form = await request.form()
+    sender_id = int(form.get("sender_id") or 0)
+    test_recipient = str(form.get("test_recipient") or "").strip()
+    test_subject = str(form.get("test_subject") or "LeadPilot Test Email").strip()
+    test_body = str(form.get("test_body") or "This is a test email from LeadPilot.").strip()
+    
+    if not sender_id or not test_recipient:
+        return JSONResponse({"error": "sender_id and test_recipient required"}, status_code=400)
+    
+    with Session() as s:
+        sender = s.get(EmailSender, sender_id)
+        if not sender:
+            return JSONResponse({"error": "Sender not found"}, status_code=404)
+        
+        decrypted_pwd = decrypt_key(sender.encrypted_password)
+        success, response = send_smtp_email(
+            sender.smtp_host,
+            sender.smtp_port,
+            sender.encryption_type,
+            sender.username,
+            decrypted_pwd,
+            sender.sender_email,
+            sender.sender_name,
+            test_recipient,
+            test_subject,
+            test_body,
+        )
+    
+    if success:
+        return {"ok": True, "message": "Test email sent successfully"}
+    else:
+        return JSONResponse({"ok": False, "error": response}, status_code=400)
+
+
+@app.get("/api/email/campaigns", response_class=JSONResponse)
+def api_email_campaigns(limit: int = 50, offset: int = 0):
+    from backend.email_campaign import list_campaigns
+    
+    campaigns, total = list_campaigns(limit, offset)
+    return {"campaigns": campaigns, "total": total}
+
+
+@app.get("/api/email/campaigns/{campaign_id}", response_class=JSONResponse)
+def api_email_campaign(campaign_id: int):
+    from backend.email_campaign import get_campaign_stats
+    
+    stats = get_campaign_stats(campaign_id)
+    if not stats:
+        return JSONResponse({"error": "Campaign not found"}, status_code=404)
+    
+    return stats
+
+
+@app.post("/api/email/campaigns", response_class=JSONResponse)
+async def create_email_campaign(request: Request):
+    from backend.email_campaign import create_campaign
+    
+    form = await request.form()
+    name = str(form.get("name") or "").strip()
+    subject = str(form.get("subject") or "").strip()
+    body = str(form.get("body") or "").strip()
+    
+    if not name:
+        return JSONResponse({"error": "Campaign name required"}, status_code=400)
+    
+    campaign, error = create_campaign(name, subject, body)
+    if error:
+        return JSONResponse({"error": error}, status_code=400)
+    
+    return {"ok": True, "id": campaign.id}
+
+
+@app.post("/api/email/campaigns/{campaign_id}/schedule", response_class=JSONResponse)
+async def schedule_email_campaign(campaign_id: int, request: Request):
+    from backend.email_campaign import schedule_campaign
+    
+    form = await request.form()
+    lead_ids_raw = form.getlist("lead_ids")
+    lead_ids = []
+    for raw in lead_ids_raw:
+        try:
+            lead_ids.append(int(raw))
+        except ValueError:
+            pass
+    
+    success, error = schedule_campaign(campaign_id, lead_ids)
+    if not success:
+        return JSONResponse({"error": error}, status_code=400)
+    
+    return {"ok": True}
+
+
+@app.post("/api/email/campaigns/{campaign_id}/start", response_class=JSONResponse)
+def start_email_campaign(campaign_id: int):
+    from backend.email_campaign import start_campaign
+    
+    success, error = start_campaign(campaign_id)
+    if not success:
+        return JSONResponse({"error": error}, status_code=400)
+    
+    return {"ok": True}
+
+
+@app.post("/api/email/campaigns/{campaign_id}/pause", response_class=JSONResponse)
+def pause_email_campaign(campaign_id: int):
+    from backend.email_campaign import pause_campaign
+    
+    success, error = pause_campaign(campaign_id)
+    if not success:
+        return JSONResponse({"error": error}, status_code=400)
+    
+    return {"ok": True}
+
+
+@app.post("/api/email/campaigns/{campaign_id}/resume", response_class=JSONResponse)
+def resume_email_campaign(campaign_id: int):
+    from backend.email_campaign import resume_campaign
+    
+    success, error = resume_campaign(campaign_id)
+    if not success:
+        return JSONResponse({"error": error}, status_code=400)
+    
+    return {"ok": True}
+
+
+@app.post("/api/email/campaigns/{campaign_id}/stop", response_class=JSONResponse)
+def stop_email_campaign(campaign_id: int):
+    from backend.email_campaign import stop_campaign
+    
+    success, error = stop_campaign(campaign_id)
+    if not success:
+        return JSONResponse({"error": error}, status_code=400)
+    
+    return {"ok": True}
+
+
+@app.get("/api/email/queue/status", response_class=JSONResponse)
+def api_email_queue_status(campaign_id: int = 0):
+    from backend.email_queue import get_campaign_queue_status
+    
+    if not campaign_id:
+        return JSONResponse({"error": "campaign_id required"}, status_code=400)
+    
+    status = get_campaign_queue_status(campaign_id)
+    return status
+
+
+@app.post("/api/email/queue/process", response_class=JSONResponse)
+def process_email_queue():
+    from backend.email_queue import get_pending_emails, process_email
+    
+    emails = get_pending_emails(batch_size=5)
+    results = []
+    
+    for email_data in emails:
+        success, message = process_email(email_data)
+        results.append({"id": email_data["id"], "success": success, "message": message})
+    
+    return {"processed": len(results), "results": results}
+
+
+@app.post("/api/email/queue/process-retries", response_class=JSONResponse)
+def process_email_retries():
+    from backend.email_queue import get_retry_emails, process_email
+    
+    emails = get_retry_emails(batch_size=5)
+    results = []
+    
+    for email_data in emails:
+        success, message = process_email(email_data)
+        results.append({"id": email_data["id"], "success": success, "message": message})
+    
+    return {"processed": len(results), "results": results}
+
+
+@app.post("/api/email/suppress", response_class=JSONResponse)
+async def suppress_email_address(request: Request):
+    from backend.email_queue import suppress_email
+    
+    form = await request.form()
+    email = str(form.get("email") or "").strip().lower()
+    reason = str(form.get("reason") or "bounce").strip()
+    
+    if not email:
+        return JSONResponse({"error": "Email required"}, status_code=400)
+    
+    success, error = suppress_email(email, reason)
+    if not success:
+        return JSONResponse({"error": error}, status_code=400)
+    
+    return {"ok": True}

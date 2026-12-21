@@ -115,10 +115,32 @@ def ai(
     system: str = "You are a practical B2B growth analyst. Be specific, concise and honest.",
     retries: int = 4,
 ) -> tuple[bool, str]:
-    """Call Groq chat completions with shared throttling, Retry-After handling, and exponential backoff."""
+    """
+    Call AI with multi-provider fallback. Backward-compatible signature.
+
+    Tries the new multi-provider manager first if any providers/keys are
+    configured. Falls back to the direct Groq implementation if the
+    manager has no chain available (e.g. no keys added yet in Settings).
+    """
+    # Try new multi-provider manager
+    try:
+        from backend.ai_provider import ai_with_fallback, _get_fallback_chain
+        chain = _get_fallback_chain("general")
+        if chain:
+            return ai_with_fallback(prompt=prompt, system=system, task_type="general")
+    except Exception as _e:
+        import logging as _logging
+        _logging.getLogger(__name__).warning(
+            "Multi-provider manager error, falling back to direct Groq: %s", _e
+        )
+
+    # Legacy direct Groq fallback
     key = (os.getenv("GROQ_API_KEY") or "").strip()
     if not key:
-        return False, "Groq API key missing. Add GROQ_API_KEY in .env and restart the app."
+        return False, (
+            "No AI providers configured. Add API keys in Settings → AI Providers, "
+            "or set GROQ_API_KEY in .env."
+        )
     try:
         from groq import Groq
 
@@ -155,6 +177,21 @@ def ai(
         return False, f"AI request failed: {last_err}"
     except Exception as e:
         return False, f"AI request failed: {e}"
+
+
+def _ai_for_task(prompt: str, system: str, task_type: str) -> tuple[bool, str]:
+    """
+    Call AI with task-aware routing through the multi-provider manager.
+    Falls back to the standard ai() function if the manager has no chain.
+    """
+    try:
+        from backend.ai_provider import ai_with_fallback, _get_fallback_chain
+        chain = _get_fallback_chain(task_type)
+        if chain:
+            return ai_with_fallback(prompt=prompt, system=system, task_type=task_type)
+    except Exception:
+        pass
+    return ai(prompt, system)
 
 
 def parse_email_draft(raw: str) -> tuple[str, str]:
@@ -513,10 +550,21 @@ def audit_site(url: str, business_name: str = "", category: str = "") -> dict:
             '  "outreach_suggestions": "Practical outreach angle, best hook, and suggested next step"\n'
             "}"
         )
-        ai_ok, ai_text = ai(
+        ai_ok, ai_text = _ai_for_task(
             prompt,
             system="You are a practical B2B growth analyst. Output valid JSON only, no markdown fences, no fake claims.",
+            task_type="website_audit",
         )
+
+        # Determine which model actually handled the request
+        actual_model_used = get_model()
+        try:
+            from backend.ai_provider import _get_fallback_chain
+            chain = _get_fallback_chain("website_audit")
+            if chain and ai_ok:
+                actual_model_used = f"{chain[0]['provider_name']}/{chain[0]['model_id']}"
+        except Exception:
+            pass
 
         if ai_ok:
             parsed = _parse_structured_report(ai_text)
@@ -547,7 +595,7 @@ def audit_site(url: str, business_name: str = "", category: str = "") -> dict:
             "outreach_suggestions": parsed["outreach_suggestions"],
             "ai_ok": ai_ok,
             "ai_error": "" if ai_ok else ai_text,
-            "model_used": get_model() if ai_ok else "",
+            "model_used": actual_model_used if ai_ok else "",
         }
     except Exception as e:
         return {
@@ -573,7 +621,7 @@ def generate_outreach_email(
     recommendations: str = "",
 ) -> tuple[bool, str, str]:
     """Generate a personalized cold email draft via AI. Returns (ok, subject_or_error, body)."""
-    ok, result = ai(
+    ok, result = _ai_for_task(
         "Create a personalized B2B cold email for this prospect. "
         "Return exactly: SUBJECT: ... then BODY: ...\n"
         f"Business: {business_name}\n"
@@ -581,7 +629,9 @@ def generate_outreach_email(
         f"Website: {website}\n"
         f"Pain points: {(pain_points or '')[:4000]}\n"
         f"Recommended services: {(recommendations or '')[:2000]}\n"
-        "Keep it concise, natural, specific, no fake claims."
+        "Keep it concise, natural, specific, no fake claims.",
+        system="You are a skilled B2B outreach copywriter. Write persuasive, specific, natural cold emails.",
+        task_type="outreach_email",
     )
     if not ok:
         return False, result, ""
