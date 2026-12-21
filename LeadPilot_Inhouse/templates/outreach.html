@@ -1,0 +1,84 @@
+{% extends 'base.html' %}
+{% block content %}
+{% include '_pipeline_bar.html' %}
+<section class="panel">
+  <div class="panelhead">
+    <div>
+      <h3>AI outreach studio</h3>
+      <p>Generate personalized, pain-point-led email drafts for one or all leads automatically. Nothing is sent automatically.</p>
+    </div>
+    <a class="btn secondary" href="/outreach/export{% if campaign_id %}?campaign_id={{ campaign_id }}{% endif %}">Export campaign drafts ↓</a>
+  </div>
+  <form class="filters" method="get">
+    <select name="campaign_id">
+      <option value="0">All campaigns</option>
+      {% for c in campaigns %}
+      <option value="{{ c.id }}" {% if campaign_id == c.id %}selected{% endif %}>{{ c.name }}</option>
+      {% endfor %}
+    </select>
+    <button>Filter</button>
+  </form>
+
+  {% if leads %}
+  <form method="post" action="/pipeline/run" id="bulk-outreach-form">
+    <input type="hidden" name="redirect_to" value="/outreach">
+    <input type="hidden" name="campaign_id" value="{{ campaign_id }}">
+    <div class="batchbar">
+      <label class="inlinecheck"><input type="checkbox" id="outreach-select-all" checked> Select all ({{ leads|length }})</label>
+      <button type="submit" name="mode" value="outreach" class="smallbtn">Generate Selected Drafts</button>
+      <button type="submit" form="outreach-all-form" class="smallbtn secondary">Generate All ({{ leads|length }})</button>
+      <button type="submit" form="full-from-outreach" class="smallbtn accentbtn">⚡ Enrich + Audit + Outreach ALL</button>
+    </div>
+  </form>
+  <form method="post" action="/pipeline/run" id="outreach-all-form" style="display:none">
+    <input type="hidden" name="redirect_to" value="/outreach">
+    <input type="hidden" name="campaign_id" value="{{ campaign_id }}">
+    <input type="hidden" name="scope" value="all">
+    <input type="hidden" name="mode" value="outreach">
+  </form>
+  <form method="post" action="/pipeline/run" id="full-from-outreach" style="display:none">
+    <input type="hidden" name="redirect_to" value="/outreach">
+    <input type="hidden" name="campaign_id" value="{{ campaign_id }}">
+    <input type="hidden" name="scope" value="all">
+    <input type="hidden" name="mode" value="full">
+  </form>
+  {% endif %}
+
+  {% for x in leads %}
+  <article class="leadcard">
+    <div class="panelhead">
+      <label class="campcheck">
+        <input type="checkbox" name="lead_ids" value="{{ x.id }}" form="bulk-outreach-form" class="outreach-cb" checked>
+        <div>
+          <b>{{ x.business_name }}</b>
+          <small>{{ x.email or 'No recipient email' }} · {{ x.campaign.name }}</small>
+        </div>
+      </label>
+      <form method="post" action="/outreach/generate">
+        <input type="hidden" name="lead_id" value="{{ x.id }}">
+        <input type="hidden" name="campaign_id" value="{{ campaign_id }}">
+        <button class="smallbtn">Generate draft</button>
+      </form>
+    </div>
+    {% if x.email_body %}
+    <div class="draft">
+      <b>Subject: {{ x.subject }}</b>
+      <p>{{ x.email_body }}</p>
+    </div>
+    {% else %}
+    <p class="muted">No draft generated yet. Click "Generate draft" or run the All-in-One AI pipeline above.</p>
+    {% endif %}
+  </article>
+  {% else %}
+  <div class="empty">Add leads via Google Maps scraper to create outreach drafts.</div>
+  {% endfor %}
+</section>
+<script>
+const oAll = document.getElementById('outreach-select-all');
+if (oAll) {
+  oAll.addEventListener('change', () => {
+    document.querySelectorAll('.outreach-cb').forEach(cb => cb.checked = oAll.checked);
+  });
+}
+</script>
+{% endblock %}

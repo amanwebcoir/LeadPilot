@@ -1,0 +1,30 @@
+{% extends 'base.html' %}
+{% block content %}
+<section class="panel">
+  <h3>System configuration</h3>
+  <p>Connection status is read from your local .env file. Add or edit keys there and restart the server.</p>
+  <div class="settingsgrid">
+    <div class="setting">
+      <span>Database</span>
+      <b class="{{ 'ok' if db_ok else 'warn' }}">● {{ 'Connected' if db_ok else 'Connection failed' }}</b>
+      <small>{{ db_error or db_url }}</small>
+    </div>
+    <div class="setting">
+      <span>Google Maps (Serper Maps API)</span>
+      <b class="{{ 'ok' if serper else 'warn' }}">● {{ 'API key configured' if serper else 'API key missing' }}</b>
+      <small>Parallel workers: {{ max_workers }} campaigns</small>
+    </div>
+    <div class="setting">
+      <span>Groq AI</span>
+      <b class="{{ 'ok' if groq else 'warn' }}">● {{ 'API key configured' if groq else 'API key missing' }}</b>
+      <small>Model: {{ model }}</small>
+    </div>
+  </div>
+  <hr>
+  <h3>Environment variables</h3>
+  <pre>GROQ_API_KEY=your_key
+GROQ_MODEL=openai/gpt-oss-20b
+SERPER_API_KEY=your_key</pre>
+  <p class="muted">Single-company deployment. Leads are scraped exclusively from Google Maps. Keep .env private and do not commit API keys.</p>
+</section>
+{% endblock %}

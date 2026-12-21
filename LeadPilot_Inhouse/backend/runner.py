@@ -1,0 +1,552 @@
+import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+
+from sqlalchemy import select
+
+from backend.db import Campaign, IntelligenceReport, Lead, PipelineJob, ScrapeJob, Session
+from backend.services import audit_site, enrich_site, generate_outreach_email, scrape_google_maps
+
+MAX_WORKERS = 4
+AI_WORKERS = 2
+_scrape_executor = ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="gmaps-worker")
+_pipeline_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pipeline-mgr")
+_lock = threading.Lock()
+
+# Maps pipeline_job_id -> "run" | "pause" | "stop"
+_pipeline_signals: dict[int, str] = {}
+_active_pipeline_ids: set[int] = set()
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _load_id_list(raw: str | None) -> list[int]:
+    try:
+        vals = json.loads(raw or "[]")
+        return [int(v) for v in vals]
+    except Exception:
+        return []
+
+
+def save_intelligence_report(session, lead_id: int, audit: dict, score: int) -> None:
+    """Create or update the persistent AI intelligence report for a lead."""
+    existing = session.scalar(select(IntelligenceReport).where(IntelligenceReport.lead_id == lead_id))
+    now = _utcnow()
+    checks_str = json.dumps(audit.get("checks") or {})
+    if existing:
+        existing.score = score
+        existing.checks_json = checks_str
+        existing.pain_points = audit.get("pain_points_text") or audit.get("report") or ""
+        existing.insights = audit.get("insights") or ""
+        existing.recommendations = audit.get("recommendations") or ""
+        existing.outreach_suggestions = audit.get("outreach_suggestions") or ""
+        existing.raw_report = audit.get("report") or ""
+        existing.model_used = audit.get("model_used") or ""
+        existing.updated_at = now
+    else:
+        session.add(
+            IntelligenceReport(
+                lead_id=lead_id,
+                score=score,
+                checks_json=checks_str,
+                pain_points=audit.get("pain_points_text") or audit.get("report") or "",
+                insights=audit.get("insights") or "",
+                recommendations=audit.get("recommendations") or "",
+                outreach_suggestions=audit.get("outreach_suggestions") or "",
+                raw_report=audit.get("report") or "",
+                model_used=audit.get("model_used") or "",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+
+def mark_stale_jobs_failed() -> None:
+    """Reset scrape jobs and safely pause unfinished pipeline jobs after a server restart."""
+    now = _utcnow()
+    with Session() as s:
+        stale_scrapes = s.scalars(select(ScrapeJob).where(ScrapeJob.status.in_(["queued", "running"]))).all()
+        for j in stale_scrapes:
+            j.status = "failed"
+            j.error = "Interrupted by server restart."
+            j.finished_at = now
+
+        stale_pipes = s.scalars(select(PipelineJob).where(PipelineJob.status.in_(["queued", "running"]))).all()
+        for p in stale_pipes:
+            all_ids = _load_id_list(p.lead_ids_json)
+            done_ids = set(_load_id_list(p.completed_ids_json))
+            remaining = [i for i in all_ids if i not in done_ids]
+            if remaining:
+                p.status = "paused"
+                p.current_lead = ""
+                p.error = "Paused by server restart — click Resume to continue."
+            else:
+                p.status = "completed"
+                p.current_lead = ""
+                p.finished_at = now
+
+        if stale_scrapes or stale_pipes:
+            s.commit()
+
+
+def _execute_scrape_job(job_id: int) -> None:
+    with Session() as s:
+        job = s.get(ScrapeJob, job_id)
+        if not job:
+            return
+        campaign_id = job.campaign_id
+        query = job.query
+        target = job.target_count
+        job.status = "running"
+        job.started_at = _utcnow()
+        s.commit()
+
+        existing_rows = s.execute(
+            select(Lead.place_id, Lead.business_name, Lead.address).where(Lead.campaign_id == campaign_id)
+        ).all()
+        existing_pids = {pid for pid, _, _ in existing_rows if pid}
+        existing_na = {(name.strip().lower(), (addr or "").strip().lower()) for _, name, addr in existing_rows}
+
+    found_total = 0
+    saved_total = 0
+    skipped_total = 0
+
+    def save_page(batch: list[dict]) -> None:
+        nonlocal found_total, saved_total, skipped_total
+        with _lock:
+            with Session() as s:
+                added_now = 0
+                skipped_now = 0
+                for item in batch:
+                    found_total += 1
+                    pid = item.get("place_id") or ""
+                    na_key = (item["business_name"].strip().lower(), item["address"].strip().lower())
+                    if (pid and pid in existing_pids) or na_key in existing_na:
+                        skipped_now += 1
+                        continue
+                    s.add(
+                        Lead(
+                            campaign_id=campaign_id,
+                            business_name=item["business_name"],
+                            category=item["category"],
+                            phone=item["phone"],
+                            website=item["website"],
+                            address=item["address"],
+                            rating=item["rating"],
+                            reviews=item["reviews"],
+                            place_id=pid,
+                            source="google_maps",
+                        )
+                    )
+                    if pid:
+                        existing_pids.add(pid)
+                    existing_na.add(na_key)
+                    added_now += 1
+                saved_total += added_now
+                skipped_total += skipped_now
+                job = s.get(ScrapeJob, job_id)
+                if job:
+                    job.found_count = found_total
+                    job.saved_count = saved_total
+                    job.skipped_count = skipped_total
+                s.commit()
+
+    try:
+        scrape_google_maps(query=query, limit=target, on_page=save_page)
+        with Session() as s:
+            job = s.get(ScrapeJob, job_id)
+            if job:
+                job.status = "completed"
+                job.found_count = found_total
+                job.saved_count = saved_total
+                job.skipped_count = skipped_total
+                job.finished_at = _utcnow()
+                s.commit()
+    except Exception as e:
+        with Session() as s:
+            job = s.get(ScrapeJob, job_id)
+            if job:
+                job.status = "failed"
+                job.found_count = found_total
+                job.saved_count = saved_total
+                job.skipped_count = skipped_total
+                job.error = str(e)
+                job.finished_at = _utcnow()
+                s.commit()
+
+
+def launch_scrape_jobs(specs: list[tuple[int, str, int]]) -> tuple[list[int], list[str]]:
+    launched: list[int] = []
+    skipped: list[str] = []
+
+    with _lock:
+        with Session() as s:
+            active_cids = set(
+                s.scalars(
+                    select(ScrapeJob.campaign_id).where(ScrapeJob.status.in_(["queued", "running"]))
+                ).all()
+            )
+            for campaign_id, query, target_count in specs:
+                camp = s.get(Campaign, campaign_id)
+                if not camp:
+                    skipped.append(f"Campaign #{campaign_id} not found.")
+                    continue
+                if campaign_id in active_cids:
+                    skipped.append(f'"{camp.name}" is already running.')
+                    continue
+                q = (query or "").strip()
+                if not q:
+                    skipped.append(f'"{camp.name}" has no search query.')
+                    continue
+                target = min(max(int(target_count), 1), 100)
+                job = ScrapeJob(
+                    campaign_id=campaign_id,
+                    query=q,
+                    target_count=target,
+                    status="queued",
+                )
+                s.add(job)
+                s.flush()
+                launched.append(job.id)
+                active_cids.add(campaign_id)
+            s.commit()
+
+    for jid in launched:
+        _scrape_executor.submit(_execute_scrape_job, jid)
+
+    return launched, skipped
+
+
+def _process_lead(lead_id: int, mode: str) -> tuple[bool, str, str]:
+    """Run enrich / intelligence / outreach / full for a single lead. Returns (ok, lead_name, error)."""
+    with Session() as s:
+        x = s.get(Lead, lead_id)
+        if not x:
+            return False, f"Lead #{lead_id}", "Lead not found."
+        name = x.business_name
+        category = x.category
+        website = x.website
+        email = x.email
+        phone = x.phone
+        pain_points = x.pain_points
+        recommendations = x.recommendations
+
+    errors: list[str] = []
+    updated_email = email
+    updated_phone = phone
+    updated_pain = pain_points
+    updated_recs = recommendations
+    updated_score = None
+    updated_status = None
+    updated_subject = None
+    updated_body = None
+    audit_result: dict | None = None
+
+    # Step 1: Enrichment
+    if mode in ("enrich", "full"):
+        if website:
+            data = enrich_site(website, business_name=name)
+            if data.get("error"):
+                errors.append(f"Enrich: {data['error']}")
+            else:
+                if not updated_email and data["email"]:
+                    updated_email = data["email"]
+                if not updated_phone and data["phone"]:
+                    updated_phone = data["phone"]
+        elif mode == "enrich":
+            return False, name, "No website URL."
+
+    # Step 2: Intelligence (single combined structured AI call + persistent report!)
+    if mode in ("intelligence", "full"):
+        if website:
+            audit_result = audit_site(website, business_name=name, category=category)
+            updated_pain = audit_result["report"]
+            if not audit_result["ok"]:
+                errors.append(f"Audit: {audit_result['report']}")
+                audit_result = None
+            else:
+                if audit_result.get("recommendations"):
+                    updated_recs = audit_result["recommendations"]
+                if audit_result.get("ai_error") and mode == "intelligence":
+                    errors.append(audit_result["ai_error"])
+                contact_bonus = (10 if updated_email else 0) + (5 if updated_phone else 0)
+                updated_score = min(100, audit_result["score_base"] + contact_bonus)
+                updated_status = "ANALYZED"
+        elif mode == "intelligence":
+            return False, name, "No website URL."
+        else:
+            updated_score = (20 if updated_email else 0) + (15 if updated_phone else 0)
+
+    # Step 3: Outreach Draft
+    if mode in ("outreach", "full"):
+        ok_mail, subj_or_err, body = generate_outreach_email(
+            business_name=name,
+            category=category,
+            website=website,
+            pain_points=updated_pain,
+            recommendations=updated_recs,
+        )
+        if ok_mail:
+            updated_subject = subj_or_err
+            updated_body = body
+        else:
+            errors.append(f"Outreach: {subj_or_err}")
+
+    # Persist updates + saved IntelligenceReport
+    with _lock:
+        with Session() as s:
+            x = s.get(Lead, lead_id)
+            if x:
+                x.email = updated_email
+                x.phone = updated_phone
+                x.pain_points = updated_pain
+                x.recommendations = updated_recs
+                if updated_score is not None:
+                    x.score = updated_score
+                if updated_status is not None and x.status == "NEW":
+                    x.status = updated_status
+                if updated_subject is not None:
+                    x.subject = updated_subject
+                if updated_body is not None:
+                    x.email_body = updated_body
+                if audit_result is not None and updated_score is not None:
+                    save_intelligence_report(s, lead_id, audit_result, updated_score)
+                s.commit()
+
+    if errors and (mode != "full" or updated_body is None):
+        return False, name, " | ".join(errors)
+    return True, name, ""
+
+
+def _execute_pipeline_job(job_id: int) -> None:
+    with _lock:
+        with Session() as s:
+            job = s.get(PipelineJob, job_id)
+            if not job:
+                return
+            if _pipeline_signals.get(job_id) in ("pause", "stop"):
+                target_status = "paused" if _pipeline_signals[job_id] == "pause" else "stopped"
+                job.status = target_status
+                job.current_lead = ""
+                if target_status == "stopped":
+                    job.finished_at = _utcnow()
+                s.commit()
+                _active_pipeline_ids.discard(job_id)
+                return
+
+            mode = job.mode
+            all_ids = _load_id_list(job.lead_ids_json)
+            completed_ids = _load_id_list(job.completed_ids_json)
+            done_set = set(completed_ids)
+            remaining = [lid for lid in all_ids if lid not in done_set]
+            done = len(completed_ids)
+            succeeded = job.success_count
+            failed = job.failed_count
+            last_err = job.error or ""
+
+            if not remaining:
+                job.status = "completed"
+                job.current_lead = ""
+                job.finished_at = _utcnow()
+                s.commit()
+                _active_pipeline_ids.discard(job_id)
+                return
+
+            job.status = "running"
+            if not job.started_at:
+                job.started_at = _utcnow()
+            job.total_count = len(all_ids)
+            job.done_count = done
+            job.error = ""
+            s.commit()
+
+    signal_triggered = ""
+    try:
+        # Process remaining leads in small chunks so pause/stop respond quickly!
+        with ThreadPoolExecutor(max_workers=AI_WORKERS, thread_name_prefix="ai-lead") as pool:
+            idx = 0
+            while idx < len(remaining):
+                with _lock:
+                    sig = _pipeline_signals.get(job_id, "run")
+                if sig in ("pause", "stop"):
+                    signal_triggered = sig
+                    break
+
+                chunk = remaining[idx : idx + AI_WORKERS]
+                idx += len(chunk)
+
+                # Update current_lead hint before starting chunk
+                with _lock:
+                    with Session() as s:
+                        job = s.get(PipelineJob, job_id)
+                        if job:
+                            names = list(
+                                s.scalars(select(Lead.business_name).where(Lead.id.in_(chunk))).all()
+                            )
+                            job.current_lead = ", ".join(names)[:200]
+                            s.commit()
+
+                futures = [(lid, pool.submit(_process_lead, lid, mode)) for lid in chunk]
+                for lid, fut in futures:
+                    try:
+                        ok, lead_name, err = fut.result()
+                    except Exception as e:
+                        ok, lead_name, err = False, f"Lead #{lid}", str(e)
+
+                    done += 1
+                    completed_ids.append(lid)
+                    if ok:
+                        succeeded += 1
+                    else:
+                        failed += 1
+                        if err:
+                            last_err = f"{lead_name}: {err}"
+
+                    with _lock:
+                        with Session() as s:
+                            job = s.get(PipelineJob, job_id)
+                            if job:
+                                job.done_count = done
+                                job.success_count = succeeded
+                                job.failed_count = failed
+                                job.completed_ids_json = json.dumps(completed_ids)
+                                if last_err:
+                                    job.error = last_err[:500]
+                                s.commit()
+
+        with _lock:
+            sig = signal_triggered or _pipeline_signals.get(job_id, "run")
+            with Session() as s:
+                job = s.get(PipelineJob, job_id)
+                if job:
+                    job.done_count = done
+                    job.success_count = succeeded
+                    job.failed_count = failed
+                    job.completed_ids_json = json.dumps(completed_ids)
+                    job.current_lead = ""
+                    if last_err:
+                        job.error = last_err[:500]
+                    if done >= len(all_ids):
+                        job.status = "failed" if (failed > 0 and succeeded == 0) else "completed"
+                        job.finished_at = _utcnow()
+                    elif sig == "pause":
+                        job.status = "paused"
+                    elif sig == "stop":
+                        job.status = "stopped"
+                        job.finished_at = _utcnow()
+                    else:
+                        job.status = "completed"
+                        job.finished_at = _utcnow()
+                    s.commit()
+            _active_pipeline_ids.discard(job_id)
+            _pipeline_signals.pop(job_id, None)
+    except Exception as e:
+        with _lock:
+            with Session() as s:
+                job = s.get(PipelineJob, job_id)
+                if job:
+                    job.status = "failed"
+                    job.error = str(e)[:500]
+                    job.current_lead = ""
+                    job.finished_at = _utcnow()
+                    s.commit()
+            _active_pipeline_ids.discard(job_id)
+            _pipeline_signals.pop(job_id, None)
+
+
+def launch_pipeline_job(lead_ids: list[int], mode: str, campaign_id: int | None = None) -> tuple[int | None, str]:
+    mode = (mode or "full").strip().lower()
+    if mode not in ("enrich", "intelligence", "outreach", "full"):
+        return None, "Invalid pipeline mode."
+    clean_ids = list(dict.fromkeys(int(i) for i in lead_ids))
+    if not clean_ids:
+        return None, "No leads selected."
+
+    with _lock:
+        with Session() as s:
+            valid_ids = list(s.scalars(select(Lead.id).where(Lead.id.in_(clean_ids))).all())
+            if not valid_ids:
+                return None, "No valid leads found."
+            job = PipelineJob(
+                campaign_id=campaign_id or None,
+                mode=mode,
+                status="queued",
+                total_count=len(valid_ids),
+                lead_ids_json=json.dumps(valid_ids),
+                completed_ids_json="[]",
+            )
+            s.add(job)
+            s.commit()
+            jid = job.id
+        _pipeline_signals[jid] = "run"
+        _active_pipeline_ids.add(jid)
+
+    _pipeline_executor.submit(_execute_pipeline_job, jid)
+    return jid, ""
+
+
+def pause_pipeline_job(job_id: int) -> tuple[bool, str]:
+    with _lock:
+        with Session() as s:
+            job = s.get(PipelineJob, job_id)
+            if not job:
+                return False, "Pipeline job not found."
+            if job.status not in ("queued", "running"):
+                return False, f"Job #{job_id} is {job.status} and cannot be paused."
+            _pipeline_signals[job_id] = "pause"
+            job.status = "paused"
+            job.current_lead = "Pausing after current lead…"
+            s.commit()
+    return True, f"Pipeline Job #{job_id} pausing safely — progress is saved."
+
+
+def stop_pipeline_job(job_id: int) -> tuple[bool, str]:
+    with _lock:
+        with Session() as s:
+            job = s.get(PipelineJob, job_id)
+            if not job:
+                return False, "Pipeline job not found."
+            if job.status in ("completed", "failed", "stopped"):
+                return False, f"Job #{job_id} is already {job.status}."
+            _pipeline_signals[job_id] = "stop"
+            was_running = job_id in _active_pipeline_ids
+            job.status = "stopped"
+            job.current_lead = "Stopping after current lead…" if was_running else ""
+            if not was_running:
+                job.finished_at = _utcnow()
+            s.commit()
+    return True, f"Pipeline Job #{job_id} stopped — completed leads are saved."
+
+
+def resume_pipeline_job(job_id: int) -> tuple[bool, str]:
+    with _lock:
+        with Session() as s:
+            job = s.get(PipelineJob, job_id)
+            if not job:
+                return False, "Pipeline job not found."
+            all_ids = _load_id_list(job.lead_ids_json)
+            done_ids = set(_load_id_list(job.completed_ids_json))
+            remaining = [i for i in all_ids if i not in done_ids]
+            if not remaining:
+                job.status = "completed"
+                job.finished_at = _utcnow()
+                s.commit()
+                return False, f"Job #{job_id} already finished all leads."
+            if job_id in _active_pipeline_ids and _pipeline_signals.get(job_id) == "run":
+                return False, f"Job #{job_id} is already running."
+            job.status = "queued"
+            job.error = ""
+            job.finished_at = None
+            job.current_lead = ""
+            s.commit()
+            already_active = job_id in _active_pipeline_ids
+            _pipeline_signals[job_id] = "run"
+            if not already_active:
+                _active_pipeline_ids.add(job_id)
+
+    if not already_active:
+        _pipeline_executor.submit(_execute_pipeline_job, job_id)
+    return True, f"Resumed Job #{job_id} with {len(remaining)} remaining leads (completed leads skipped)."

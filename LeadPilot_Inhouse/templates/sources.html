@@ -1,0 +1,136 @@
+{% extends 'base.html' %}
+{% block content %}
+{% if not serper_ok %}
+<div class="alert">SERPER_API_KEY is missing in <code>.env</code>. Add your key and restart the server to scrape Google Maps.</div>
+{% endif %}
+{% if not campaigns %}
+<div class="alert">Create one or more campaigns in <a href="/campaigns">Campaigns</a> before launching Google Maps scrapers.</div>
+{% endif %}
+
+<section class="panel">
+  <div class="panelhead">
+    <div>
+      <h3>Multi-campaign Google Maps scraper</h3>
+      <p>Select 1 to 4+ campaigns to scrape Google Maps simultaneously ({{ max_workers }} parallel workers). Duplicate places per campaign are skipped automatically.</p>
+    </div>
+    <span class="pill" id="active-pill">{{ active_count }} / {{ max_workers }} active</span>
+  </div>
+  {% if campaigns %}
+  <form method="post" action="/sources/scrape">
+    <input type="hidden" name="redirect_to" value="/sources">
+    <div class="batchbar">
+      <label class="inlinecheck"><input type="checkbox" id="pick-all"> Select all</label>
+      <select name="target_count" title="Leads per campaign">
+        <option value="20">20 leads per campaign</option>
+        <option value="40">40 leads per campaign</option>
+        <option value="60">60 leads per campaign</option>
+        <option value="100">100 leads per campaign</option>
+      </select>
+      <button type="submit" {% if not serper_ok %}disabled{% endif %}>Launch Google Maps scrapers</button>
+    </div>
+    <div class="tablewrap">
+      <table>
+        <tr>
+          <th style="width:36px"></th>
+          <th>CAMPAIGN</th>
+          <th>GOOGLE MAPS QUERY (EDITABLE)</th>
+          <th>CURRENT LEADS</th>
+        </tr>
+        {% for c in campaigns %}
+        <tr>
+          <td><input type="checkbox" name="campaign_ids" value="{{ c.id }}" class="src-cb" checked></td>
+          <td><b>{{ c.name }}</b><small>{{ [c.category, c.location]|select|join(' · ') }}</small></td>
+          <td><input name="query_{{ c.id }}" value="{{ queries[c.id] }}" placeholder="e.g. Dental Clinic in Noida, India"></td>
+          <td id="cnt-{{ c.id }}">{{ counts[c.id] }}</td>
+        </tr>
+        {% endfor %}
+      </table>
+    </div>
+  </form>
+  {% else %}
+  <div class="empty">No campaigns yet. <a href="/campaigns">Create campaigns first →</a></div>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <div class="panelhead">
+    <div>
+      <h3>Live & recent scrape jobs</h3>
+      <p>Updates automatically every few seconds while jobs are running.</p>
+    </div>
+  </div>
+  <div class="tablewrap">
+    <table>
+      <tr>
+        <th>JOB</th>
+        <th>CAMPAIGN</th>
+        <th>QUERY</th>
+        <th>STATUS</th>
+        <th>PROGRESS</th>
+        <th>ERROR</th>
+      </tr>
+      <tbody id="jobs-body">
+        {% for j in jobs %}
+        <tr>
+          <td>#{{ j.id }}</td>
+          <td><b>{{ j.campaign.name if j.campaign else j.campaign_id }}</b></td>
+          <td>{{ j.query }}</td>
+          <td><span class="pill status-{{ j.status }}">{{ j.status|upper }}</span></td>
+          <td>{{ j.saved_count }} saved / {{ j.target_count }} target{% if j.skipped_count %}<small>{{ j.skipped_count }} duplicates skipped</small>{% endif %}</td>
+          <td><small class="errtext">{{ j.error }}</small></td>
+        </tr>
+        {% else %}
+        <tr><td colspan="6" class="empty">No Google Maps scrape jobs launched yet.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<script>
+const pickAll = document.getElementById('pick-all');
+if (pickAll) {
+  pickAll.checked = document.querySelectorAll('.src-cb').length > 0;
+  pickAll.addEventListener('change', () => {
+    document.querySelectorAll('.src-cb').forEach(cb => cb.checked = pickAll.checked);
+  });
+}
+function esc(str) {
+  return String(str || '').replace(/[&<>"']/g, s => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[s]));
+}
+async function pollJobs() {
+  try {
+    const res = await fetch('/api/jobs');
+    if (!res.ok) return;
+    const data = await res.json();
+    const pill = document.getElementById('active-pill');
+    if (pill) pill.textContent = `${data.active_count} / ${data.max_workers} active`;
+    for (const [cid, count] of Object.entries(data.campaign_counts || {})) {
+      const el = document.getElementById(`cnt-${cid}`);
+      if (el) el.textContent = count;
+    }
+    const body = document.getElementById('jobs-body');
+    if (body) {
+      if (!data.jobs.length) {
+        body.innerHTML = '<tr><td colspan="6" class="empty">No Google Maps scrape jobs launched yet.</td></tr>';
+      } else {
+        body.innerHTML = data.jobs.map(j => `
+          <tr>
+            <td>#${j.id}</td>
+            <td><b>${esc(j.campaign_name)}</b></td>
+            <td>${esc(j.query)}</td>
+            <td><span class="pill status-${esc(j.status)}">${esc(j.status.toUpperCase())}</span></td>
+            <td>${j.saved_count} saved / ${j.target_count} target${j.skipped_count ? `<small>${j.skipped_count} duplicates skipped</small>` : ''}</td>
+            <td><small class="errtext">${esc(j.error)}</small></td>
+          </tr>
+        `).join('');
+      }
+    }
+    if (data.active_count > 0) setTimeout(pollJobs, 2500);
+  } catch (e) {}
+}
+{% if active_count > 0 %}
+setTimeout(pollJobs, 2000);
+{% endif %}
+</script>
+{% endblock %}
