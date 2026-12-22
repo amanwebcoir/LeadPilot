@@ -300,8 +300,8 @@ def ai(
     key = (os.getenv("GROQ_API_KEY") or "").strip()
     if not key:
         return False, (
-            "No AI providers configured. Add API keys in Settings → AI Providers, "
-            "or set GROQ_API_KEY in .env."
+            "No AI providers configured. Add an API key and model in Settings or set "
+            "provider API keys/models in .env."
         )
     try:
         from groq import Groq
@@ -324,7 +324,7 @@ def ai(
                     return False, "AI returned an empty response."
                 return True, content
             except Exception as e:
-                last_err = str(e)
+                last_err = str(e).replace(key, "[REDACTED]")
                 if _is_rate_limit_error(e) and attempt < retries:
                     retry_after = _extract_retry_after(e)
                     delay = retry_after if retry_after is not None else min(30.0, (2.0 ** (attempt + 1)))
@@ -338,7 +338,7 @@ def ai(
                 break
         return False, f"AI request failed: {last_err}"
     except Exception as e:
-        return False, f"AI request failed: {e}"
+        return False, f"AI request failed: {str(e).replace(key, '[REDACTED]')}"
 
 
 def _ai_for_task(prompt: str, system: str, task_type: str) -> tuple[bool, str]:

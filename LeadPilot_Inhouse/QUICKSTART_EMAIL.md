@@ -27,6 +27,8 @@ python -m backend.auth_cli create-user
 
 There is no default application password. Restart LeadPilot after changing `.env`.
 
+The AI provider manager also reads Groq, OpenRouter, Gemini, and Hugging Face API keys/models from `.env`. Use `<PROVIDER>_API_KEY` and `<PROVIDER>_MODEL`, or comma-separated `<PROVIDER>_API_KEYS` and `<PROVIDER>_MODELS` for multiple credentials/models. If at least one complete environment provider/model pair is configured, these values are authoritative and database-configured AI keys/models are not used. Requests appear in **Settings → Recent AI requests** and the usage summary without storing key values or prompts. Restart LeadPilot after editing `.env`. The settings page shows configured provider names and model IDs, but never the API keys.
+
 For isolated local testing without login, set the environment variable before startup:
 
 ```powershell

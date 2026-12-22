@@ -108,19 +108,40 @@
       <small>Parallel workers: {{ max_workers }} campaigns</small>
     </div>
     <div class="setting">
-      <span>Legacy Groq (env fallback)</span>
-      <b class="{{ 'ok' if groq else 'warn' }}">● {{ 'API key set in .env' if groq else 'Not set — use provider manager below' }}</b>
+      <span>Groq environment fallback</span>
+      <b class="{{ 'ok' if groq else 'warn' }}">● {{ 'API key set in .env' if groq else 'Not configured in .env' }}</b>
       <small>Fallback model: {{ model }}</small>
     </div>
   </div>
   <hr>
   <h3>Environment variables</h3>
-  <pre>LEADPILOT_SESSION_SECRET=&lt;private secret, at least 32 characters&gt;
-LEADPILOT_SESSION_COOKIE_SECURE=true  # set false only for loopback HTTP development
-GROQ_API_KEY=your_key           # legacy single-key fallback
+  <pre>GROQ_API_KEY=your_key
 GROQ_MODEL=openai/gpt-oss-20b
-SERPER_API_KEY=your_key
-LEADPILOT_ENCRYPTION_KEY=&lt;existing persistent key&gt;  # required; never rotate after storing credentials</pre>
+OPENROUTER_API_KEY=your_key
+OPENROUTER_MODELS=provider/model-a,provider/model-b
+GEMINI_API_KEY=your_key
+GEMINI_MODEL=your-model-id
+HUGGINGFACE_API_KEY=your_key
+HUGGINGFACE_MODELS=organization/model-a,organization/model-b
+# Optional multiple keys: PROVIDER_API_KEYS=key1,key2
+# Optional multiple models: PROVIDER_MODELS=model1,model2</pre>
+  {% if env_ai_providers %}
+  <h4>Environment LLM providers</h4>
+  <div class="tablewrap">
+    <table>
+      <tr><th>PROVIDER</th><th>API KEYS</th><th>MODELS</th></tr>
+      {% for provider in env_ai_providers %}
+      <tr>
+        <td>{{ provider.display_name }}</td>
+        <td>{{ provider.api_key_count }} configured (values hidden)</td>
+        <td>{{ provider.models|join(', ') }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">No supported environment LLM key/model pairs detected. Set them in <code>.env</code> and restart LeadPilot.</p>
+  {% endif %}
   <p class="muted">Single-company deployment. Leads are scraped exclusively from Google Maps. Keep <code>.env</code> private and do not commit API keys.</p>
 </section>
 
@@ -168,6 +189,34 @@ LEADPILOT_ENCRYPTION_KEY=&lt;existing persistent key&gt;  # required; never rota
 </section>
 {% endif %}
 
+{% if recent_ai_logs %}
+<section class="panel">
+  <h3>Recent AI requests</h3>
+  <p class="muted">Request metadata only; prompts, API keys, and raw provider errors are not displayed.</p>
+  <div class="tablewrap">
+    <table>
+      <tr><th>TIME</th><th>PROVIDER</th><th>MODEL</th><th>TASK</th><th>SOURCE</th><th>RESULT</th><th>ATTEMPTS</th><th>LATENCY</th></tr>
+      {% for log in recent_ai_logs %}
+      <tr>
+        <td><small>{{ log.timestamp }}</small></td>
+        <td>{{ log.provider }}</td>
+        <td><code>{{ log.model }}</code></td>
+        <td>{{ log.task }}</td>
+        <td>{{ '.env' if log.source == 'environment' else 'Settings' }}</td>
+        <td>
+          <span class="pill {{ 'status-completed' if log.success else 'status-failed' }}">
+            {{ 'SUCCESS' if log.success else (log.error_category or 'FAILED')|upper }}
+          </span>
+        </td>
+        <td>{{ log.attempts }}</td>
+        <td>{{ log.execution_time_ms }}ms</td>
+      </tr>
+      {% endfor %}
+    </table>
+  </div>
+</section>
+{% endif %}
+
 {# ── Active Fallback Chain Preview ────────────────────────────────── #}
 <section class="panel" id="chain-section">
   <div class="panelhead">
@@ -187,9 +236,12 @@ LEADPILOT_ENCRYPTION_KEY=&lt;existing persistent key&gt;  # required; never rota
   <div class="panelhead">
     <div>
       <h3>AI Provider Manager</h3>
-      <p>Configure multiple providers, keys and models. The system picks the highest-priority healthy combination automatically.</p>
+      <p>Database-backed provider configuration is used only when no complete LLM key/model pair is configured in <code>.env</code>.</p>
     </div>
   </div>
+  {% if env_ai_providers %}
+  <p class="muted">Environment configuration is active. The database provider entries below are preserved but ignored until the environment provider/model settings are removed.</p>
+  {% endif %}
 
   {% if ai_providers %}
   {% for prov in ai_providers %}
@@ -522,12 +574,12 @@ async function refreshChain() {
     list.innerHTML = `
       <div class="tablewrap">
         <table>
-          <tr><th>#</th><th>PROVIDER</th><th>KEY ID</th><th>MODEL</th><th>CAPABILITIES</th></tr>
+          <tr><th>#</th><th>PROVIDER</th><th>CONFIG SOURCE</th><th>MODEL</th><th>CAPABILITIES</th></tr>
           ${chain.map(s => `
             <tr>
               <td><b>${s.step}</b></td>
               <td>${s.display_name}</td>
-              <td><code>${s.key_id}</code></td>
+              <td><code>${s.source === 'environment' ? '.env' : 'Settings'}</code></td>
               <td><code style="font-size:11px">${s.model_id}</code></td>
               <td>${(s.capabilities || []).map(c => `<span class="pill" style="margin:1px">${c}</span>`).join('')}</td>
             </tr>

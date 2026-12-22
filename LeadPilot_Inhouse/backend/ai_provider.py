@@ -13,6 +13,7 @@ Provides:
 
 import json
 import logging
+import os
 import random
 import re
 import threading
@@ -56,6 +57,15 @@ DEFAULT_PROVIDERS = [
         "priority": 40,
     },
 ]
+
+_ENV_PROVIDER_ALIASES = {
+    "groq": {"api_keys": ("GROQ_API_KEYS", "GROQ_API_KEY")},
+    "openrouter": {"api_keys": ("OPENROUTER_API_KEYS", "OPENROUTER_API_KEY")},
+    "gemini": {"api_keys": ("GEMINI_API_KEYS", "GEMINI_API_KEY")},
+    "huggingface": {
+        "api_keys": ("HUGGINGFACE_API_KEYS", "HUGGINGFACE_API_KEY", "HF_TOKEN")
+    },
+}
 
 # Maps task identifiers to the minimum capabilities a model must expose.
 # "json_output" is treated as best-effort — a model is NOT excluded for
@@ -242,11 +252,89 @@ def _ensure_default_providers() -> None:
         s.commit()
 
 
+def _split_env_values(value: str | None) -> list[str]:
+    if not value:
+        return []
+    return list(dict.fromkeys(part.strip() for part in re.split(r"[,;\r\n]+", value) if part.strip()))
+
+
+def _get_environment_provider_slots() -> list[dict]:
+    """Build priority-ordered provider slots from private process environment."""
+    slots = []
+    for provider in DEFAULT_PROVIDERS:
+        provider_name = provider["provider_name"]
+        prefix = provider_name.upper()
+        aliases = _ENV_PROVIDER_ALIASES[provider_name]["api_keys"]
+
+        keys = []
+        for variable in aliases:
+            keys.extend(_split_env_values(os.getenv(variable)))
+        keys = list(dict.fromkeys(keys))
+        if not keys:
+            continue
+
+        models = _split_env_values(os.getenv(f"{prefix}_MODELS"))
+        models.extend(_split_env_values(os.getenv(f"{prefix}_MODEL")))
+        models = list(dict.fromkeys(models))
+        if not models and provider_name == "groq":
+            models = ["openai/gpt-oss-20b"]
+        if not models:
+            continue
+
+        for key_index, plain_key in enumerate(keys, start=1):
+            for model_id in models:
+                slots.append(
+                    {
+                        "provider_name": provider_name,
+                        "display_name": provider["display_name"],
+                        "base_url": provider["base_url"],
+                        "key_id": None,
+                        "plain_key": plain_key,
+                        "model_db_id": None,
+                        "model_id": model_id,
+                        "capabilities": ["chat"],
+                        "max_tokens": 4096,
+                        "source": "environment",
+                        "key_label": f".env key {key_index}",
+                    }
+                )
+    return slots
+
+
+def get_environment_provider_summary() -> list[dict]:
+    """Return configured environment provider names and models, never key values."""
+    providers = {}
+    for slot in _get_environment_provider_slots():
+        provider = providers.setdefault(
+            slot["provider_name"],
+            {
+                "provider_name": slot["provider_name"],
+                "display_name": slot["display_name"],
+                "key_labels": set(),
+                "models": [],
+            },
+        )
+        provider["key_labels"].add(slot["key_label"])
+        if slot["model_id"] not in provider["models"]:
+            provider["models"].append(slot["model_id"])
+    return [
+        {
+            "provider_name": provider["provider_name"],
+            "display_name": provider["display_name"],
+            "api_key_count": len(provider["key_labels"]),
+            "models": provider["models"],
+        }
+        for provider in providers.values()
+    ]
+
+
 def _get_fallback_chain(task_type: str = "general") -> list[dict]:
     """
     Build a priority-ordered list of (provider, key, model) slots.
 
-    Each slot dict contains:
+    A valid environment configuration is authoritative. Database slots are
+    used only when no complete environment provider/model pair is configured.
+    Each slot contains:
         provider_name, display_name, base_url,
         key_id, plain_key,
         model_db_id, model_id (string), capabilities, max_tokens
@@ -255,6 +343,10 @@ def _get_fallback_chain(task_type: str = "general") -> list[dict]:
     keys/models currently in cooldown.
     """
     from backend.ai_models import AIProvider, AIProviderKey, AIModel
+
+    environment_chain = _get_environment_provider_slots()
+    if environment_chain:
+        return environment_chain
 
     now = _utcnow()
     chain: list[dict] = []
@@ -325,6 +417,8 @@ def _get_fallback_chain(task_type: str = "general") -> list[dict]:
                             "model_id": model.model_id,
                             "capabilities": model.get_capabilities(),
                             "max_tokens": model.max_tokens,
+                            "source": "database",
+                            "key_label": f"Database key {key.id}",
                         }
                     )
 
@@ -476,7 +570,11 @@ def _attempt_request(
         return True, content, ""
     except Exception as e:
         category = classify_error(e)
-        return False, str(e), category
+        message = str(e)
+        api_key = slot.get("plain_key")
+        if api_key:
+            message = message.replace(api_key, "[REDACTED]")
+        return False, message, category
 
 
 # ---------------------------------------------------------------------------
@@ -507,7 +605,7 @@ def execute_ai_request(
             error_category="no_providers",
             error_message=(
                 "No enabled AI providers/keys/models are configured. "
-                "Add a provider key in Settings → AI Providers."
+                "Set a supported provider key and model in .env or configure one in Settings."
             ),
             execution_time_ms=int((time.monotonic() - start_time) * 1000),
         )
@@ -543,8 +641,10 @@ def execute_ai_request(
                     fallback_used=fallback_used,
                     execution_time_ms=elapsed,
                 )
-                _record_key_success(key_id)
-                _record_model_success(model_pk)
+                if key_id is not None:
+                    _record_key_success(key_id)
+                if model_pk is not None:
+                    _record_model_success(model_pk)
                 _log_request(result, task_type)
                 return result
 
@@ -554,24 +654,27 @@ def execute_ai_request(
             if error_category == "rate_limit":
                 # Back off and try the next key/provider immediately
                 delay = min(60.0, (2.0 ** slot_attempt) + random.uniform(0.5, 2.0))
-                _record_key_failure(key_id, error_category, RATE_LIMIT_COOLDOWN_MIN)
+                if key_id is not None:
+                    _record_key_failure(key_id, error_category, RATE_LIMIT_COOLDOWN_MIN)
                 logger.info(
-                    "Rate limit hit on %s key=%d. Cooling down key for %.0f min, moving on.",
-                    provider_name, key_id, RATE_LIMIT_COOLDOWN_MIN,
+                    "Rate limit hit on %s (%s). Cooling down the key for %.0f min, moving on.",
+                    provider_name, slot["key_label"], RATE_LIMIT_COOLDOWN_MIN,
                 )
                 break  # do NOT retry the same key
 
             elif error_category == "auth_error":
-                _record_key_failure(key_id, error_category, AUTH_COOLDOWN_MIN)
+                if key_id is not None:
+                    _record_key_failure(key_id, error_category, AUTH_COOLDOWN_MIN)
                 logger.warning(
-                    "Auth error on %s key=%d. Key marked failed, moving to next key.",
-                    provider_name, key_id,
+                    "Auth error on %s (%s). Moving to the next key.",
+                    provider_name, slot["key_label"],
                 )
                 break
 
             elif error_category == "model_not_found":
                 # Permanent until admin re-enables it
-                _record_model_failure(model_pk, error_category, 0)
+                if model_pk is not None:
+                    _record_model_failure(model_pk, error_category, 0)
                 logger.warning(
                     "Model '%s' not found on %s. Disabling model slot.",
                     slot["model_id"], provider_name,
@@ -596,8 +699,10 @@ def execute_ai_request(
                     time.sleep(delay)
                     continue
                 else:
-                    _record_key_failure(key_id, error_category, DEFAULT_COOLDOWN_MIN)
-                    _record_model_failure(model_pk, error_category, DEFAULT_COOLDOWN_MIN)
+                    if key_id is not None:
+                        _record_key_failure(key_id, error_category, DEFAULT_COOLDOWN_MIN)
+                    if model_pk is not None:
+                        _record_model_failure(model_pk, error_category, DEFAULT_COOLDOWN_MIN)
                     break
 
             elif error_category == "empty_response":
@@ -766,6 +871,8 @@ def get_fallback_chain_preview(task_type: str = "general") -> list[dict]:
             "provider": slot["provider_name"],
             "display_name": slot["display_name"],
             "key_id": slot["key_id"],
+            "key_source": slot["key_label"],
+            "source": slot["source"],
             "model_id": slot["model_id"],
             "capabilities": slot["capabilities"],
         }
@@ -837,6 +944,42 @@ def get_ai_stats(limit_hours: int = 24) -> dict:
         logger.warning("Failed to gather AI stats: %s", e)
 
     return result
+
+
+def get_recent_ai_logs(limit: int = 50) -> list[dict]:
+    """Return recent request metadata without prompts, credentials, or raw errors."""
+    from backend.ai_models import AIRequestLog
+
+    try:
+        with Session() as s:
+            logs = (
+                s.query(AIRequestLog)
+                .order_by(AIRequestLog.created_at.desc(), AIRequestLog.id.desc())
+                .limit(max(1, min(limit, 200)))
+                .all()
+            )
+            return [
+                {
+                    "timestamp": (
+                        log.created_at.strftime("%Y-%m-%d %H:%M:%S")
+                        if log.created_at
+                        else ""
+                    ),
+                    "provider": log.provider_name or "unknown",
+                    "model": log.model_id or "unknown",
+                    "task": log.task_type or "general",
+                    "source": "environment" if log.provider_key_id is None else "settings",
+                    "success": bool(log.success),
+                    "attempts": log.attempts,
+                    "fallback_used": bool(log.fallback_used),
+                    "execution_time_ms": log.execution_time_ms or 0,
+                    "error_category": log.error_category or "",
+                }
+                for log in logs
+            ]
+    except Exception as e:
+        logger.warning("Failed to retrieve recent AI request logs: %s", e)
+        return []
 
 
 def test_key(key_id: int) -> dict:

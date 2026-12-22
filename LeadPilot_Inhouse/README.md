@@ -28,7 +28,24 @@ Open http://127.0.0.1:8000
 > Set `LEADPILOT_ENCRYPTION_KEY` before adding SMTP accounts; it protects stored SMTP passwords and must remain stable across restarts.
 
 ## Environment
-`SERPER_API_KEY`, `GROQ_API_KEY`, `GROQ_MODEL`, `LEADPILOT_ENCRYPTION_KEY`, `LEADPILOT_SESSION_SECRET`, `LEADPILOT_SESSION_COOKIE_SECURE`, `LEADPILOT_TESTING_AUTH_BYPASS`, `DATABASE_URL`, `COMPANY_NAME`.
+The supported LLM providers can be configured from `.env` instead of the Settings manager: `GROQ_API_KEY` / `GROQ_MODEL`, `OPENROUTER_API_KEY` / `OPENROUTER_MODEL`, `GEMINI_API_KEY` / `GEMINI_MODEL`, and `HUGGINGFACE_API_KEY` / `HUGGINGFACE_MODEL`. Use `*_API_KEYS` and `*_MODELS` for comma-separated multiple keys or models. When at least one complete environment provider/model pair is configured, environment configuration is authoritative and Settings/database AI keys and models are not used. If no complete environment pair is present, the existing Settings/database provider manager remains active. Requests are recorded in the recent AI request log and usage summary without storing API key values or prompts. Restart LeadPilot after changing `.env`.
+
+Other environment settings include `SERPER_API_KEY`, `LEADPILOT_ENCRYPTION_KEY`, `LEADPILOT_SESSION_SECRET`, `LEADPILOT_SESSION_COOKIE_SECURE`, `LEADPILOT_TESTING_AUTH_BYPASS`, `DATABASE_URL`, and `COMPANY_NAME`.
+
+Example (replace placeholders locally; never commit the real keys):
+
+```dotenv
+GROQ_API_KEY=your-groq-key
+GROQ_MODELS=model-id-one,model-id-two
+OPENROUTER_API_KEY=your-openrouter-key
+OPENROUTER_MODELS=provider/model-one,provider/model-two
+GEMINI_API_KEY=your-gemini-key
+GEMINI_MODEL=your-gemini-model-id
+HUGGINGFACE_API_KEY=your-huggingface-token
+HUGGINGFACE_MODELS=organization/model-one,organization/model-two
+```
+
+Hugging Face also accepts `HF_TOKEN` as an alias for `HUGGINGFACE_API_KEY`.
 
 Authentication requires a private `LEADPILOT_SESSION_SECRET` (at least 32 characters). Generate and save it locally:
 

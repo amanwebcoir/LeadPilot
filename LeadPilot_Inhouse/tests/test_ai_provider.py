@@ -238,6 +238,40 @@ class TestFallbackChain(unittest.TestCase):
         chain = self._ap._get_fallback_chain("general")
         self.assertEqual(chain, [])
 
+    def test_environment_keys_and_models_build_safe_priority_slots(self):
+        variables = {
+            f"{provider}_{suffix}": ""
+            for provider in ("GROQ", "OPENROUTER", "GEMINI", "HUGGINGFACE")
+            for suffix in ("API_KEY", "API_KEYS", "MODEL", "MODELS")
+        }
+        variables["HF_TOKEN"] = ""
+        variables.update(
+            {
+                "GROQ_API_KEYS": "dummy-groq-one,dummy-groq-two",
+                "GROQ_MODELS": "groq-model-one,groq-model-two",
+                "GEMINI_API_KEY": "dummy-gemini-key",
+                "GEMINI_MODEL": "gemini-model",
+            }
+        )
+        self._add_provider_key_model(self._Session)
+
+        with patch.dict(os.environ, variables):
+            chain = self._ap._get_fallback_chain("general")
+            summary = self._ap.get_environment_provider_summary()
+
+        self.assertEqual(len(chain), 5)
+        self.assertEqual(chain[0]["provider_name"], "groq")
+        self.assertEqual(chain[0]["plain_key"], "dummy-groq-one")
+        self.assertEqual(chain[0]["model_id"], "groq-model-one")
+        self.assertTrue(all(slot["source"] == "environment" for slot in chain))
+        self.assertTrue(all(slot["key_id"] is None for slot in chain))
+        self.assertEqual(
+            [(provider["provider_name"], provider["api_key_count"]) for provider in summary],
+            [("groq", 2), ("gemini", 1)],
+        )
+        self.assertNotIn("dummy-groq-one", json.dumps(summary))
+        self.assertNotIn("dummy-gemini-key", json.dumps(summary))
+
     def test_chain_built_correctly(self):
         self._add_provider_key_model(self._Session)
         chain = self._ap._get_fallback_chain("general")
@@ -470,6 +504,96 @@ class TestExecuteAIRequest(unittest.TestCase):
         self.assertEqual(result.content, "Hello world")
         self.assertFalse(result.fallback_used)
         self.assertEqual(result.attempts, 1)
+
+    def test_environment_request_is_logged_without_database_health_updates(self):
+        from backend.ai_models import AIRequestLog
+
+        self._log_patcher.stop()
+        self._log_patcher = patch.object(
+            self._ap, "_log_request", wraps=self._ap._log_request
+        )
+        self._log_patcher.start()
+        slot = {
+            "provider_name": "gemini",
+            "display_name": "Google Gemini",
+            "base_url": "https://example.test/v1",
+            "key_id": None,
+            "plain_key": "dummy-env-key",
+            "model_db_id": None,
+            "model_id": "gemini-test-model",
+            "capabilities": ["chat"],
+            "max_tokens": 4096,
+            "source": "environment",
+            "key_label": ".env key 1",
+        }
+
+        with patch.object(self._ap, "_get_fallback_chain", return_value=[slot]):
+            with patch(
+                "backend.ai_provider._attempt_request",
+                return_value=(True, "mocked response", ""),
+            ):
+                result = self._ap.execute_ai_request("test prompt")
+
+        self.assertTrue(result.success)
+        self.assertIsNone(result.provider_key_id)
+        self._ap._record_key_success.assert_not_called()
+        self._ap._record_model_success.assert_not_called()
+        with self._Session() as session:
+            log = session.query(AIRequestLog).one()
+            self.assertEqual(log.provider_name, "gemini")
+            self.assertEqual(log.model_id, "gemini-test-model")
+            self.assertIsNone(log.provider_key_id)
+            self.assertTrue(log.success)
+        stats = self._ap.get_ai_stats()
+        self.assertEqual(stats["by_provider"]["gemini"]["total"], 1)
+        self.assertEqual(stats["by_model"]["gemini-test-model"]["success"], 1)
+        recent_logs = self._ap.get_recent_ai_logs()
+        self.assertEqual(recent_logs[0]["source"], "environment")
+        self.assertEqual(recent_logs[0]["model"], "gemini-test-model")
+        self.assertNotIn("dummy-env-key", json.dumps(recent_logs))
+
+    def test_environment_auth_failure_does_not_update_database_health(self):
+        slot = {
+            "provider_name": "groq",
+            "display_name": "Groq",
+            "base_url": "https://example.test/v1",
+            "key_id": None,
+            "plain_key": "dummy-env-key",
+            "model_db_id": None,
+            "model_id": "groq-test-model",
+            "capabilities": ["chat"],
+            "max_tokens": 4096,
+            "source": "environment",
+            "key_label": ".env key 1",
+        }
+        with patch.object(self._ap, "_get_fallback_chain", return_value=[slot]):
+            with patch(
+                "backend.ai_provider._attempt_request",
+                return_value=(False, "Invalid API key", "auth_error"),
+            ):
+                result = self._ap.execute_ai_request("test prompt")
+
+        self.assertFalse(result.success)
+        self._ap._record_key_failure.assert_not_called()
+        self._ap._record_model_failure.assert_not_called()
+
+    def test_provider_error_redacts_environment_api_key(self):
+        secret = "dummy-env-key"
+        slot = {
+            "plain_key": secret,
+            "base_url": "https://example.test/v1",
+            "model_id": "test-model",
+            "max_tokens": 16,
+        }
+
+        with patch("openai.OpenAI", side_effect=RuntimeError(f"request failed with {secret}")):
+            success, message, _ = self._ap._attempt_request(
+                "test prompt", "system", slot
+            )
+
+        self.assertFalse(success)
+        self.assertNotIn(secret, message)
+        self.assertIn("[REDACTED]", message)
 
     def test_failure_no_chain(self):
         # Temporarily clear all providers

@@ -1013,7 +1013,12 @@ def api_outreach_logs(campaign_id: int, limit: int = 50):
 
 @app.get("/settings", response_class=HTMLResponse)
 def settings(request: Request):
-    from backend.ai_provider import get_provider_health_summary, get_ai_stats
+    from backend.ai_provider import (
+        get_ai_stats,
+        get_environment_provider_summary,
+        get_provider_health_summary,
+        get_recent_ai_logs,
+    )
     from backend.security import _encryption_validated, _validation_error
 
     db_ok = False
@@ -1028,9 +1033,13 @@ def settings(request: Request):
     try:
         ai_providers = get_provider_health_summary()
         ai_stats = get_ai_stats(limit_hours=24)
+        env_ai_providers = get_environment_provider_summary()
+        recent_ai_logs = get_recent_ai_logs(limit=50)
     except Exception:
         ai_providers = []
         ai_stats = {}
+        env_ai_providers = []
+        recent_ai_logs = []
 
     encryption_ok = _encryption_validated and not _validation_error
     encryption_error = "Encryption key is missing or invalid." if _validation_error else ""
@@ -1043,11 +1052,13 @@ def settings(request: Request):
         db_error=db_error,
         encryption_ok=encryption_ok,
         encryption_error=encryption_error,
-        groq=bool((os.getenv("GROQ_API_KEY") or "").strip()),
+        groq=any(p["provider_name"] == "groq" for p in env_ai_providers),
         serper=bool((os.getenv("SERPER_API_KEY") or "").strip()),
         model=get_model(),
         ai_providers=ai_providers,
+        env_ai_providers=env_ai_providers,
         ai_stats=ai_stats,
+        recent_ai_logs=recent_ai_logs,
     )
 
 
