@@ -1,256 +1,73 @@
-# Email Infrastructure Quick Start Guide
+# Sending Email from LeadPilot
 
-Get the email system running in 5 minutes.
+## 1. Configure the application
 
-## Step 1: Verify Installation (1 minute)
+Create a private `.env` file and configure the Serper and AI provider keys needed to collect and analyze leads. For a new installation only, generate a persistent `LEADPILOT_ENCRYPTION_KEY` before adding SMTP accounts:
 
-```bash
-cd LeadPilot_Inhouse
-python verify_email_system.py
+```powershell
+python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
-Expected output:
-```
-✓ All verification checks PASSED
-✓ ALL 6 COMPONENTS WORKING
-Email infrastructure is production-ready!
-```
+Put the generated value in `.env` only for a new installation and keep it unchanged. It encrypts saved SMTP passwords. If an encryption key is already configured, do not regenerate or replace it. Restart the application after changing `.env`.
 
-## Step 2: Add SMTP Account (1 minute)
+Configure a session signing secret separately; it is not the encryption key:
 
-### Via UI (Easiest)
-1. Go to **Settings** page
-2. Click **+ Add SMTP Account**
-3. Fill in SMTP details:
-   - SMTP Host: `smtp.gmail.com`
-   - Port: `587`
-   - Encryption: `STARTTLS`
-   - Username: `your-email@gmail.com`
-   - Password: `your-app-specific-password` (not regular password)
-   - Sender Email: `noreply@yourcompany.com`
-4. Click **Test & Add Account**
-5. Wait for connection test to pass
-6. Account created ✓
-
-### Via API
-```bash
-curl -X POST http://localhost:8000/api/email/senders \
-  -H "Content-Type: application/json" \
-  -d '{
-    "smtp_host": "smtp.gmail.com",
-    "smtp_port": 587,
-    "encryption_type": "starttls",
-    "username": "your-email@gmail.com",
-    "password": "app-password",
-    "sender_name": "Your Company",
-    "sender_email": "noreply@yourcompany.com",
-    "hourly_limit": 100,
-    "daily_limit": 1000,
-    "priority": 100
-  }'
+```dotenv
+LEADPILOT_SESSION_SECRET=<locally-generated-secret-at-least-32-characters>
+LEADPILOT_SESSION_COOKIE_SECURE=true
 ```
 
-### Via CSV Bulk Import
-1. Go to **Settings** page
-2. Click **📥 Import from CSV**
-3. Paste CSV:
-```
-smtp_host,smtp_port,encryption_type,username,password,sender_name,sender_email,hourly_limit,daily_limit
-smtp.gmail.com,587,starttls,account1@gmail.com,pass123,Company1,noreply1@company.com,100,1000
-smtp.outlook.com,587,starttls,account2@outlook.com,pass456,Company2,noreply2@company.com,100,1000
-```
-4. Click **Import Accounts**
-5. Done ✓
+Generate a session secret locally with `python -c "import secrets; print(secrets.token_urlsafe(48))"`. Keep secure cookies enabled for HTTPS. For local loopback-only HTTP development, `LEADPILOT_SESSION_COOKIE_SECURE=false` is required; do not use that setting on a network-facing deployment.
 
-## Step 3: Create Email Campaign (1 minute)
+Create the first login account interactively (password input is not echoed):
 
-### Via UI
-1. Go to **Outreach** page
-2. Scroll to **Email Campaign Manager**
-3. Click **+ Create Campaign**
-4. Fill in:
-   - Campaign Name: `Spring Outreach 2024`
-   - Subject: `Quick tip for your business`
-   - Body: `Hi there, we noticed...`
-5. Click **Create**
-6. Campaign ready ✓
-
-### Via API
-```bash
-curl -X POST http://localhost:8000/api/email/campaigns \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "Spring Outreach 2024",
-    "subject": "Quick tip for your business",
-    "body": "Hi there, we noticed..."
-  }'
+```powershell
+python -m backend.auth_cli create-user
 ```
 
-## Step 4: Schedule Campaign with Leads (1 minute)
+There is no default application password. Restart LeadPilot after changing `.env`.
 
-### Via API
-```bash
-# Get lead IDs with emails
-curl http://localhost:8000/api/leads | grep -o '"id":[0-9]*' 
+For isolated local testing without login, set the environment variable before startup:
 
-# Schedule campaign with those leads
-curl -X POST http://localhost:8000/api/email/campaigns/1/schedule \
-  -H "Content-Type: application/json" \
-  -d '{"lead_ids": [1, 2, 3, 4, 5]}'
+```powershell
+$env:LEADPILOT_TESTING_AUTH_BYPASS = "true"
+python -m uvicorn app:app --reload
 ```
 
-## Step 5: Start Sending (< 1 minute)
+It bypasses authentication and CSRF only for direct loopback connections without proxy-forwarding headers. All other requests remain protected. Do not enable it on a shared or production deployment; unset it or set it to `false` to restore normal authentication. When enabled without a configured session secret, a random per-process session secret is used.
 
-### Via API
-```bash
-# Start campaign
-curl -X POST http://localhost:8000/api/email/campaigns/1/start
+## 2. Add and activate an SMTP account
 
-# Process pending emails
-curl -X POST http://localhost:8000/api/email/queue/process
+1. Open **Settings** in LeadPilot.
+2. Choose **Add SMTP Account** and enter the SMTP host, port, encryption mode, username, password/app password, and sender address.
+3. Select **Test & Add Account**. LeadPilot checks the SMTP connection before saving it.
+4. Select **Activate** for the new account. New accounts are inactive until explicitly activated.
 
-# Check status
-curl "http://localhost:8000/api/email/queue/status?campaign_id=1"
+## Optional environment SMTP fallback for local testing
+
+Add these settings to `.env` (do not change `LEADPILOT_ENCRYPTION_KEY`):
+
+```dotenv
+SMTP_ENV_ENABLED=true
+SMTP_ENV_HOST=smtp.gmail.com
+SMTP_ENV_PORT=587
+SMTP_ENV_ENCRYPTION_TYPE=starttls
+SMTP_ENV_USERNAME=your-address@gmail.com
+SMTP_ENV_PASSWORD=your-provider-app-password
+SMTP_ENV_SENDER_EMAIL=your-address@gmail.com
+SMTP_ENV_SENDER_NAME=LeadPilot Local Test
 ```
 
-Expected response:
-```json
-{
-  "total": 5,
-  "pending": 0,
-  "sent": 5,
-  "failed": 0,
-  "retry_scheduled": 0
-}
-```
+Restart the LeadPilot process after editing `.env`. Set `SMTP_ENV_ENABLED=false` to turn this sender off. It is an in-memory fallback used only when there is no healthy, active database sender; it does not create or overwrite database accounts or join database round-robin. Its SMTP connection/login is checked before it is marked healthy. It does not enqueue a test email, but the existing background worker can process already-pending messages, so ensure only intended recipients are queued while the fallback is enabled. Keep `.env` private.
 
-## Done! ✓
+## 3. Generate and send campaign emails
 
-Your email system is now live. Continue with:
+1. Make sure the campaign has leads with email addresses. Run enrichment if contact details are missing.
+2. Run the website intelligence/audit step; personalized email generation requires intelligence for each lead.
+3. Open **Outreach Studio**, choose the campaign, and select **Generate All Emails**.
+4. Review the ready-to-send count, then select **Send All** and confirm.
+5. Review the delivery logs and campaign counts for sent or failed messages.
 
-### Monitor Queue Regularly
-```bash
-# Run every 1-5 minutes
-curl -X POST http://localhost:8000/api/email/queue/process
-curl -X POST http://localhost:8000/api/email/queue/process-retries
-```
+The sender selector observes each account's configured hourly and daily limits. If no email is sent, check that an SMTP account is active and healthy, that its credentials still work, and that eligible leads have both an email address and intelligence data.
 
-### View Sender Status
-```bash
-curl http://localhost:8000/api/email/senders
-```
-
-### Check Campaign Stats
-```bash
-curl "http://localhost:8000/api/email/campaigns/1"
-```
-
----
-
-## Common Tasks
-
-### Add More Senders
-UI: Settings → + Add SMTP Account
-API: `POST /api/email/senders`
-
-### Test Sender Connection
-UI: Settings → Account List → Test
-API: `POST /api/email/senders/{id}/test`
-
-### Pause/Resume Campaign
-UI: Outreach → Campaign → Pause/Resume
-API: `POST /api/email/campaigns/{id}/pause` or `resume`
-
-### Stop Campaign
-UI: Outreach → Campaign → Stop
-API: `POST /api/email/campaigns/{id}/stop`
-
-### Add Email to Suppression List
-API: `POST /api/email/suppress`
-```bash
-curl -X POST http://localhost:8000/api/email/suppress \
-  -H "Content-Type: application/json" \
-  -d '{
-    "email": "bounce@example.com",
-    "reason": "hard_bounce"
-  }'
-```
-
-### View Delivery Logs
-```bash
-# SQL query
-sqlite3 data/leadpilot.db \
-  "SELECT recipient, status, error_message FROM email_logs LIMIT 20;"
-```
-
----
-
-## Tips & Tricks
-
-### Gmail Setup
-1. Enable 2-Step Verification
-2. Create App Password: https://myaccount.google.com/apppasswords
-3. Use app password in SMTP account (not regular password)
-4. Recommended: hourly_limit=80, daily_limit=500
-
-### Outlook Setup
-1. Use your email and regular password
-2. SMTP: `smtp-mail.outlook.com:587` with STARTTLS
-3. Recommended: hourly_limit=100, daily_limit=1000
-
-### Rate Limiting
-- Conservative: 50 email/hour, 500/day
-- Moderate: 100 email/hour, 1000/day
-- Aggressive: 300+ email/hour, 5000+/day (high-volume)
-
-### Monitoring
-- Check `/api/email/queue/status` for queue depth
-- Monitor `/api/email/senders` for sender health
-- Review `email_logs` table for delivery issues
-
----
-
-## Troubleshooting
-
-### "No eligible senders"
-- Check SMTP account is enabled: Settings → Account → Status
-- Check `production_active=true`: Only active senders used
-- Check health_status is "healthy": Test connection if "untested"
-- Check cooldown: Sender in cooldown after repeated failures
-
-### "SMTP Connection failed"
-- For Gmail: Use app-specific password, not regular password
-- For Outlook: Use `smtp-mail.outlook.com`, enable less secure apps
-- Verify host, port, encryption_type are correct
-- Test via Settings page → Account → Test button
-
-### Emails not sending
-- Check pending count: `GET /api/email/queue/status`
-- Process queue: `POST /api/email/queue/process`
-- Check campaign status is "running": Start campaign if paused
-- Review `email_logs` for error messages
-
-### High failure rate
-- Check sender health: Settings → Account → Health
-- Review rate limits: Not exceeding hourly/daily limits
-- Check SMTP credentials still valid: Passwords may expire
-- Test sender: Settings → Account → Test
-
----
-
-## Full Documentation
-
-For complete details, see:
-- **EMAIL_INFRASTRUCTURE.md** - Full reference (500+ lines)
-- **IMPLEMENTATION_SUMMARY.md** - What was built
-- **API Docs** - In code comments in `app.py`
-
-## Support
-
-- Check EMAIL_INFRASTRUCTURE.md troubleshooting section
-- Review test examples in `tests/test_email_service.py`
-- Run verification: `python verify_email_system.py`
-
----
-
-**Status**: Ready to send emails! 🚀
+Use provider-approved SMTP credentials (often an app password), respect provider sending limits, and contact only appropriate recipients.

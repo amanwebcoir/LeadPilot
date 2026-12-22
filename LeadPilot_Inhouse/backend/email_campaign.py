@@ -81,14 +81,18 @@ def schedule_campaign(
             if not lead_ids:
                 return False, "No leads selected"
 
-            # Get leads
-            leads = s.query(Lead).filter(Lead.id.in_(lead_ids)).all()
+            # De-duplicate submitted IDs so an input list cannot queue the same lead twice.
+            requested_ids = list(dict.fromkeys(lead_ids))
+            leads = s.query(Lead).filter(Lead.id.in_(requested_ids)).all()
             if not leads:
                 return False, "No valid leads found"
 
             # Create queue entries
+            queued_count = 0
+            no_email_count = 0
             for lead in leads:
                 if not lead.email:
+                    no_email_count += 1
                     continue  # Skip leads without email
 
                 queue_item = EmailQueue(
@@ -100,10 +104,13 @@ def schedule_campaign(
                     status="pending",
                 )
                 s.add(queue_item)
+                queued_count += 1
 
             # Update campaign
-            campaign.total_leads = len(leads)
-            campaign.queued_count = len(leads)
+            campaign.total_leads = len(requested_ids)
+            campaign.queued_count = queued_count
+            campaign.no_email_count = no_email_count
+            campaign.skipped_count = len(requested_ids) - len(leads)
             campaign.status = "scheduled"
             campaign.started_at = _utcnow()
 
@@ -204,10 +211,19 @@ def stop_campaign(campaign_id: int) -> Tuple[bool, str]:
             campaign.finished_at = _utcnow()
 
             # Mark all pending/processing items as cancelled
-            s.query(EmailQueue).filter(
+            cancelled_count = s.query(EmailQueue).filter(
                 EmailQueue.campaign_id == campaign_id,
                 EmailQueue.status.in_(["pending", "processing", "retry_scheduled"]),
-            ).update({"status": "cancelled"})
+            ).update(
+                {
+                    "status": "cancelled",
+                    "claimed_at": None,
+                    "claim_token": None,
+                    "sender_id": None,
+                },
+                synchronize_session=False,
+            )
+            campaign.queued_count = max(0, campaign.queued_count - cancelled_count)
 
             s.commit()
             return True, ""
@@ -245,6 +261,15 @@ def get_campaign_stats(campaign_id: int) -> dict:
             .scalar()
             or 0
         )
+        retry_scheduled = (
+            s.query(func.count(EmailQueue.id))
+            .filter(
+                EmailQueue.campaign_id == campaign_id,
+                EmailQueue.status == "retry_scheduled",
+            )
+            .scalar()
+            or 0
+        )
         sent = (
             s.query(func.count(EmailQueue.id))
             .filter(
@@ -278,10 +303,14 @@ def get_campaign_stats(campaign_id: int) -> dict:
             "name": campaign.name,
             "status": campaign.status,
             "total_leads": campaign.total_leads,
+            "queued": pending + processing + retry_scheduled,
+            "skipped": campaign.skipped_count,
+            "without_email": campaign.no_email_count,
             "sent": sent,
             "failed": failed,
             "pending": pending,
             "processing": processing,
+            "retry_scheduled": retry_scheduled,
             "cancelled": cancelled,
             "created_at": campaign.created_at.isoformat() if campaign.created_at else None,
             "started_at": campaign.started_at.isoformat() if campaign.started_at else None,

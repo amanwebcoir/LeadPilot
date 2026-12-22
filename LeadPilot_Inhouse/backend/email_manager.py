@@ -247,6 +247,7 @@ def create_sender(
     hourly_limit: int = 100,
     daily_limit: int = 1000,
     priority: int = 100,
+    connection_verified: bool = False,
 ) -> Tuple[EmailSender | None, str]:
     """
     Create a new SMTP sender account.
@@ -278,7 +279,7 @@ def create_sender(
                 hourly_limit=hourly_limit,
                 daily_limit=daily_limit,
                 priority=priority,
-                health_status="untested",
+                health_status="healthy" if connection_verified else "untested",
             )
 
             s.add(sender)

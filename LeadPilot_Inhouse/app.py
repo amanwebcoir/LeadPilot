@@ -3,35 +3,68 @@ import io
 import json
 import os
 from pathlib import Path
-from urllib.parse import urlencode
+import secrets
+from urllib.parse import urlencode, urlsplit
 
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
-# Register AI provider models with SQLAlchemy Base BEFORE any DB usage
-from backend import ai_models as _ai_models_module  # noqa: F401
-from backend.db import engine, Base as _Base
-_Base.metadata.create_all(engine)
+TESTING_AUTH_BYPASS_VALUE = (
+    os.getenv("LEADPILOT_TESTING_AUTH_BYPASS") or "false"
+).strip().lower()
+if TESTING_AUTH_BYPASS_VALUE not in {"true", "false"}:
+    raise RuntimeError("LEADPILOT_TESTING_AUTH_BYPASS must be true or false.")
+TESTING_AUTH_BYPASS = TESTING_AUTH_BYPASS_VALUE == "true"
 
-# Seed the four default provider rows (idempotent)
-try:
-    from backend.ai_provider import _ensure_default_providers
-    _ensure_default_providers()
-except Exception as _e:
+SESSION_SECRET = (os.getenv("LEADPILOT_SESSION_SECRET") or "").strip()
+if not SESSION_SECRET and TESTING_AUTH_BYPASS:
+    SESSION_SECRET = secrets.token_urlsafe(48)
+if len(SESSION_SECRET) < 32:
+    raise RuntimeError("LEADPILOT_SESSION_SECRET must be configured with at least 32 characters.")
+
+COOKIE_SECURE_VALUE = (os.getenv("LEADPILOT_SESSION_COOKIE_SECURE") or "true").strip().lower()
+if COOKIE_SECURE_VALUE not in {"true", "false"}:
+    raise RuntimeError("LEADPILOT_SESSION_COOKIE_SECURE must be true or false.")
+SESSION_COOKIE_SECURE = COOKIE_SECURE_VALUE == "true"
+
+# Validate encryption key early - before any credential operations
+from backend.security import validate_encryption_on_startup
+_encryption_valid, _encryption_error = validate_encryption_on_startup()
+if not _encryption_valid:
+    import sys
     import logging as _logging
-    _logging.getLogger(__name__).warning("Could not seed default AI providers: %s", _e)
+    _logger = _logging.getLogger(__name__)
+    _logger.critical(
+        "Encryption Key Validation Failed:\n%s\n\n"
+        "This is a critical error. The application cannot start without a valid encryption key.\n"
+        "Please fix the LEADPILOT_ENCRYPTION_KEY in your .env file and restart.",
+        _encryption_error
+    )
+    # Print to stderr for immediate visibility
+    print(f"CRITICAL: {_encryption_error}", file=sys.stderr)
+    sys.exit(1)
 
 from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from starlette.middleware.sessions import SessionMiddleware
 from sqlalchemy import func, or_, select, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import joinedload
 
-from backend.db import Campaign, IntelligenceReport, Lead, PipelineJob, ScrapeJob, Session, URL as DB_URL
+from backend.db import (
+    AppUser,
+    Campaign,
+    IntelligenceReport,
+    Lead,
+    PipelineJob,
+    ScrapeJob,
+    Session,
+    initialize_database,
+)
+from backend.auth import AuthMiddleware, verify_password
 from backend.runner import (
     AI_WORKERS,
     MAX_WORKERS,
@@ -40,6 +73,7 @@ from backend.runner import (
     mark_stale_jobs_failed,
     pause_pipeline_job,
     resume_pipeline_job,
+    resume_queued_jobs,
     save_intelligence_report,
     stop_pipeline_job,
 )
@@ -53,9 +87,20 @@ from backend.services import (
 )
 
 (BASE_DIR / "data").mkdir(exist_ok=True)
-mark_stale_jobs_failed()
 
 app = FastAPI(title="LeadPilot In-house")
+app.add_middleware(
+    AuthMiddleware,
+    testing_auth_bypass_enabled=TESTING_AUTH_BYPASS,
+)
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=SESSION_SECRET,
+    session_cookie="leadpilot_session",
+    max_age=12 * 60 * 60,
+    same_site="lax",
+    https_only=SESSION_COOKIE_SECURE,
+)
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
@@ -103,6 +148,7 @@ def page(request: Request, name: str, title: str = "", **kw):
             "path": path,
             "title": resolved_title,
             "company": company,
+            "csrf_token": request.session.get("csrf_token", ""),
             "max_workers": MAX_WORKERS,
             "ai_workers": AI_WORKERS,
             "mode_labels": MODE_LABELS,
@@ -120,7 +166,7 @@ def get_campaigns(s):
 
 
 def get_leads(s, cid: int | None = None):
-    q = select(Lead).options(joinedload(Lead.campaign)).order_by(Lead.id.desc())
+    q = select(Lead).order_by(Lead.id.desc())
     if cid:
         q = q.where(Lead.campaign_id == cid)
     return s.scalars(q).all()
@@ -129,7 +175,6 @@ def get_leads(s, cid: int | None = None):
 def get_recent_jobs(s, limit: int = 25):
     return s.scalars(
         select(ScrapeJob)
-        .options(joinedload(ScrapeJob.campaign))
         .order_by(ScrapeJob.id.desc())
         .limit(limit)
     ).all()
@@ -138,7 +183,6 @@ def get_recent_jobs(s, limit: int = 25):
 def get_recent_pipelines(s, limit: int = 10):
     return s.scalars(
         select(PipelineJob)
-        .options(joinedload(PipelineJob.campaign))
         .order_by(PipelineJob.id.desc())
         .limit(limit)
     ).all()
@@ -151,6 +195,63 @@ def get_latest_job_by_campaign(s):
         if j.campaign_id not in latest:
             latest[j.campaign_id] = j
     return latest
+
+
+def _safe_next_path(value: str) -> str:
+    parsed = urlsplit(value)
+    if value.startswith("/") and not value.startswith("//") and not parsed.scheme and not parsed.netloc:
+        return value
+    return "/"
+
+
+def _login_page(request: Request, error: str = "", next_path: str = "/"):
+    with db() as s:
+        setup_required = s.query(AppUser.id).first() is None
+
+    return templates.TemplateResponse(
+        request=request,
+        name="login.html",
+        context={
+            "csrf_token": request.session.get("csrf_token", ""),
+            "error": error,
+            "setup_required": setup_required,
+            "next_path": _safe_next_path(next_path),
+        },
+        status_code=401 if error else 200,
+    )
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_page(request: Request):
+    return _login_page(request, next_path=request.query_params.get("next", "/"))
+
+
+@app.post("/login", response_class=HTMLResponse)
+async def login(request: Request):
+    form = await request.form()
+    username = str(form.get("username") or "").strip().lower()
+    password = str(form.get("password") or "")
+    next_path = _safe_next_path(str(form.get("next") or "/"))
+
+    user_id = None
+    with db() as s:
+        user = s.query(AppUser).filter_by(username=username, is_active=True).first()
+        if user and verify_password(password, user.password_hash):
+            user_id = user.id
+
+    if user_id is None:
+        return _login_page(request, error="Invalid username or password.", next_path=next_path)
+
+    request.session.clear()
+    request.session["user_id"] = user_id
+    request.session["csrf_token"] = secrets.token_urlsafe(32)
+    return RedirectResponse(next_path, status_code=303)
+
+
+@app.post("/logout")
+def logout(request: Request):
+    request.session.clear()
+    return RedirectResponse("/login", status_code=303)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -467,7 +568,7 @@ async def scrape_multiple(request: Request):
 def lead_page(request: Request, q: str = "", campaign_id: int = 0):
     q = q.strip()
     with db() as s:
-        query = select(Lead).options(joinedload(Lead.campaign)).order_by(Lead.id.desc())
+        query = select(Lead).order_by(Lead.id.desc())
         if campaign_id:
             query = query.where(Lead.campaign_id == campaign_id)
         if q:
@@ -628,7 +729,6 @@ def intelligence(request: Request, campaign_id: int = 0, report: int = 0):
         rep_q = (
             select(IntelligenceReport)
             .join(Lead, IntelligenceReport.lead_id == Lead.id)
-            .options(joinedload(IntelligenceReport.lead).joinedload(Lead.campaign))
             .order_by(IntelligenceReport.score.desc(), IntelligenceReport.updated_at.desc())
         )
         if campaign_id:
@@ -642,7 +742,6 @@ def intelligence(request: Request, campaign_id: int = 0, report: int = 0):
             if not selected_report:
                 selected_report = s.scalar(
                     select(IntelligenceReport)
-                    .options(joinedload(IntelligenceReport.lead).joinedload(Lead.campaign))
                     .where(IntelligenceReport.lead_id == report)
                 )
         elif reports:
@@ -777,6 +876,9 @@ def api_outreach_campaigns():
                 "email_sent": stats["sent"],
                 "email_failed": stats["failed"],
                 "email_pending": stats["pending"],
+                "email_queued": stats["queued"],
+                "email_skipped": stats["skipped"],
+                "leads_without_email": stats["without_email"],
             })
         
         return {"campaigns": result}
@@ -798,28 +900,52 @@ def api_outreach_leads(campaign_id: int):
 @app.post("/api/outreach/campaign/{campaign_id}/generate", response_class=JSONResponse)
 def api_outreach_generate(campaign_id: int):
     """Auto-generate emails for all leads in campaign."""
-    from backend.email_outreach import get_campaign_leads_with_intelligence, auto_generate_email_for_lead, create_email_campaign_from_leads
+    from backend.email_outreach import (
+        auto_generate_email_for_lead,
+        create_email_campaign_from_leads,
+        get_campaign_leads_with_intelligence,
+        get_queued_lead_ids,
+    )
     
     leads = get_campaign_leads_with_intelligence(campaign_id)
-    generated = 0
+    queued_lead_ids = get_queued_lead_ids(campaign_id)
+    generated_emails = []
     errors = []
     
     for lead in leads:
-        if not lead["has_email"] or not lead["has_intelligence"]:
+        if (
+            not lead["has_email"]
+            or not lead["has_intelligence"]
+            or lead["id"] in queued_lead_ids
+        ):
             continue
         
         success, subject, body = auto_generate_email_for_lead(lead)
         if success:
-            generated += 1
+            generated_emails.append({
+                "lead_id": lead["id"],
+                "subject": subject,
+                "body": body,
+            })
         else:
             errors.append(f"{lead['name']}: {body}")
     
-    if generated > 0:
+    if generated_emails:
         with db() as s:
             campaign = s.get(Campaign, campaign_id)
-            ok, err = create_email_campaign_from_leads(campaign.name, campaign_id, [l["id"] for l in leads if l["has_email"] and l["has_intelligence"]])
-            if not ok:
-                return {"success": False, "error": err}
+            if not campaign:
+                return JSONResponse({"success": False, "error": "Campaign not found"}, status_code=404)
+            campaign_name = campaign.name
+
+        ok, generated, err = create_email_campaign_from_leads(
+            campaign_name,
+            campaign_id,
+            generated_emails,
+        )
+        if not ok:
+            return JSONResponse({"success": False, "error": err}, status_code=400)
+    else:
+        generated = 0
     
     return {
         "success": True,
@@ -854,12 +980,17 @@ def api_outreach_stats(campaign_id: int):
 @app.get("/api/outreach/campaign/{campaign_id}/logs", response_class=JSONResponse)
 def api_outreach_logs(campaign_id: int, limit: int = 50):
     """Get email delivery logs for campaign."""
+    from backend.email_outreach import get_outreach_email_campaign_id
     from backend.email_models import EmailLog
     
+    email_campaign_id = get_outreach_email_campaign_id(campaign_id)
+    if not email_campaign_id:
+        return {"logs": []}
+
     with db() as s:
         logs = (
             s.query(EmailLog)
-            .filter_by(campaign_id=campaign_id)
+            .filter_by(campaign_id=email_campaign_id)
             .order_by(EmailLog.created_at.desc())
             .limit(limit)
             .all()
@@ -883,6 +1014,7 @@ def api_outreach_logs(campaign_id: int, limit: int = 50):
 @app.get("/settings", response_class=HTMLResponse)
 def settings(request: Request):
     from backend.ai_provider import get_provider_health_summary, get_ai_stats
+    from backend.security import _encryption_validated, _validation_error
 
     db_ok = False
     db_error = ""
@@ -890,8 +1022,8 @@ def settings(request: Request):
         with db() as s:
             s.execute(text("SELECT 1"))
         db_ok = True
-    except Exception as e:
-        db_error = str(e)
+    except Exception:
+        db_error = "Database connection failed. Check DATABASE_URL locally."
 
     try:
         ai_providers = get_provider_health_summary()
@@ -900,17 +1032,44 @@ def settings(request: Request):
         ai_providers = []
         ai_stats = {}
 
+    encryption_ok = _encryption_validated and not _validation_error
+    encryption_error = "Encryption key is missing or invalid." if _validation_error else ""
+
     return page(
         request,
         "settings.html",
-        db_url=DB_URL,
+        db_url_display="Connection string hidden.",
         db_ok=db_ok,
         db_error=db_error,
+        encryption_ok=encryption_ok,
+        encryption_error=encryption_error,
         groq=bool((os.getenv("GROQ_API_KEY") or "").strip()),
         serper=bool((os.getenv("SERPER_API_KEY") or "").strip()),
         model=get_model(),
         ai_providers=ai_providers,
         ai_stats=ai_stats,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Encryption & Security Routes
+# ---------------------------------------------------------------------------
+
+@app.get("/api/security/encryption/status", response_class=JSONResponse)
+def api_encryption_status():
+    """Check encryption key status."""
+    from backend.security import _encryption_validated, _validation_error
+    return {
+        "valid": _encryption_validated and not _validation_error,
+        "error": "Encryption key is missing or invalid." if _validation_error else None,
+    }
+
+
+@app.post("/api/security/encryption/generate-key", response_class=JSONResponse)
+def api_generate_encryption_key():
+    return JSONResponse(
+        {"error": "Encryption key generation is disabled in the web API. Manage it locally."},
+        status_code=410,
     )
 
 
@@ -1245,6 +1404,7 @@ async def create_smtp_sender(request: Request):
         hourly_limit=hourly_limit,
         daily_limit=daily_limit,
         priority=priority,
+        connection_verified=True,
     )
 
     if error:
@@ -1331,6 +1491,62 @@ def delete_smtp_sender(sender_id: int):
         return JSONResponse({"error": error}, status_code=400)
     
     return {"ok": True}
+
+
+@app.post("/api/email/senders/{sender_id}/update-password", response_class=JSONResponse)
+async def update_sender_password(sender_id: int, request: Request):
+    """
+    Update SMTP credential password for a sender.
+    
+    This endpoint is used when a sender has 'credentials_invalid' status to allow
+    users to re-enter the password.
+    
+    Returns:
+        { "ok": true } if successful
+    """
+    from backend.email_manager import update_sender
+    from backend.email_service import test_smtp_connection
+    from backend.db import Session
+    from backend.email_models import EmailSender
+    from backend.security import encrypt_key
+    from datetime import datetime, timezone
+    
+    form = await request.form()
+    new_password = str(form.get("password") or "").strip()
+    
+    if not new_password:
+        return JSONResponse({"error": "Password required"}, status_code=400)
+    
+    with Session() as s:
+        sender = s.get(EmailSender, sender_id)
+        if not sender:
+            return JSONResponse({"error": "Sender not found"}, status_code=404)
+        
+        # Test connection with new password before saving
+        test_ok, test_error = test_smtp_connection(
+            sender.smtp_host,
+            sender.smtp_port,
+            sender.encryption_type,
+            sender.username,
+            new_password,
+        )
+        
+        if not test_ok:
+            return JSONResponse(
+                {"error": f"Connection test failed: {test_error}"}, 
+                status_code=400
+            )
+        
+        # Encrypt and save new password
+        encrypted_pwd = encrypt_key(new_password)
+        sender.encrypted_password = encrypted_pwd
+        sender.health_status = "healthy"  # Reset to healthy
+        sender.last_test_success = True
+        sender.last_test_error = ""
+        sender.last_test_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        s.commit()
+    
+    return {"ok": True, "message": "Password updated successfully"}
 
 
 @app.post("/api/email/senders/import", response_class=JSONResponse)
@@ -1554,3 +1770,36 @@ async def suppress_email_address(request: Request):
         return JSONResponse({"error": error}, status_code=400)
     
     return {"ok": True}
+
+
+
+# ---------------------------------------------------------------------------
+# Email Runner Lifecycle
+# ---------------------------------------------------------------------------
+
+@app.on_event("startup")
+async def startup_email_worker():
+    """Initialize and start the email processing worker on app startup."""
+    initialize_database()
+    from backend.ai_provider import _ensure_default_providers
+
+    _ensure_default_providers()
+    mark_stale_jobs_failed()
+    resume_queued_jobs()
+    from backend.email_runner import start_email_worker
+    import logging as _logging
+    
+    logger = _logging.getLogger(__name__)
+    logger.info("Starting email worker on application startup")
+    start_email_worker()
+
+
+@app.on_event("shutdown")
+async def shutdown_email_worker():
+    """Stop the email processing worker on app shutdown."""
+    from backend.email_runner import stop_email_worker
+    import logging as _logging
+    
+    logger = _logging.getLogger(__name__)
+    logger.info("Stopping email worker on application shutdown")
+    stop_email_worker()

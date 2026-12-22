@@ -13,7 +13,12 @@ Tests cover:
 
 import json
 import pytest
+import smtplib
+import uuid
 from datetime import datetime, timedelta, timezone
+from cryptography.fernet import Fernet
+from unittest.mock import Mock, patch
+from sqlalchemy.orm import Session as OrmSession
 
 from backend.db import Session, Lead, Campaign, engine, Base
 from backend.email_models import (
@@ -24,7 +29,7 @@ from backend.email_models import (
     EmailLog,
     EmailSuppression,
 )
-from backend.email_service import test_smtp_connection, send_smtp_email, _utcnow
+from backend.email_service import send_smtp_email, _utcnow
 from backend.email_manager import (
     parse_csv_import,
     create_sender,
@@ -47,7 +52,7 @@ from backend.email_queue import (
     get_campaign_queue_status,
 )
 from backend.email_sender import get_next_eligible_sender, mark_sender_cooldown, reset_sender_cooldown
-from backend.security import encrypt_key, decrypt_key, mask_key
+from backend.security import encrypt_key, decrypt_key, mask_key, reset_encryption_validation
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -64,7 +69,16 @@ def test_session():
     s = Session()
     yield s
     # Clean up after test
-    for model in [EmailSender, EmailCampaign, EmailQueue, EmailLog, EmailSuppression]:
+    for model in [
+        EmailQueue,
+        EmailLog,
+        EmailSuppression,
+        EmailCampaign,
+        SMTPRotationState,
+        EmailSender,
+        Lead,
+        Campaign,
+    ]:
         s.query(model).delete()
     s.commit()
     s.close()
@@ -125,13 +139,13 @@ class TestEmailModels:
     def test_email_queue_item(self, test_session):
         """Test creating queue items."""
         campaign = EmailCampaign(name="Test", status="draft")
+        source_campaign = Campaign(name="Queue item source campaign")
         lead = Lead(
-            campaign_id=1,
+            campaign=source_campaign,
             business_name="Test Business",
             email="contact@example.com",
         )
-        test_session.add(campaign)
-        test_session.add(lead)
+        test_session.add_all([campaign, source_campaign, lead])
         test_session.commit()
 
         queue = EmailQueue(
@@ -155,6 +169,111 @@ class TestEmailModels:
 
         found = test_session.query(EmailSuppression).filter_by(email="bounced@example.com").first()
         assert found is not None
+
+
+def test_outreach_queue_is_linked_to_lead_campaign_and_deduplicated(monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    import backend.email_outreach as email_outreach
+    import backend.email_queue as email_queue
+    import backend.email_sender as email_sender
+
+    test_engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(test_engine)
+    test_session_factory = sessionmaker(bind=test_engine, expire_on_commit=False)
+    monkeypatch.setattr(email_outreach, "Session", test_session_factory)
+
+    try:
+        with test_session_factory() as s:
+            campaign = Campaign(name="Outreach queue mapping test")
+            s.add(campaign)
+            s.flush()
+            lead = Lead(
+                campaign_id=campaign.id,
+                business_name="Queue mapping test lead",
+                email="queue-test@example.com",
+            )
+            s.add(lead)
+            s.commit()
+            campaign_id = campaign.id
+            lead_id = lead.id
+            sender = EmailSender(
+                smtp_host="smtp.example.com",
+                smtp_port=587,
+                encryption_type="starttls",
+                username="sender@example.com",
+                encrypted_password=encrypt_key("test-password"),
+                sender_email="sender@example.com",
+                health_status="healthy",
+                production_active=True,
+            )
+            s.add(sender)
+            s.commit()
+            sender_id = sender.id
+
+        generated = [{
+            "lead_id": lead_id,
+            "subject": "A relevant idea",
+            "body": "Hello, here is a useful suggestion.",
+        }]
+        success, added, error = email_outreach.create_email_campaign_from_leads(
+            "Outreach queue mapping test",
+            campaign_id,
+            generated,
+        )
+
+        assert success, error
+        assert added == 1
+        assert email_outreach.get_queued_lead_ids(campaign_id) == {lead_id}
+        stats = email_outreach.get_campaign_email_stats(campaign_id)
+        assert stats["total_logs"] == 0
+        assert stats["sent"] == 0
+        assert stats["failed"] == 0
+        assert stats["pending"] == 1
+        assert stats["queued"] == 1
+
+        success, added, error = email_outreach.create_email_campaign_from_leads(
+            "Outreach queue mapping test",
+            campaign_id,
+            generated,
+        )
+        assert success, error
+        assert added == 0
+        assert email_outreach.get_campaign_email_stats(campaign_id)["total_logs"] == 0
+        assert email_outreach.get_campaign_email_stats(campaign_id)["queued"] == 1
+
+        with test_session_factory() as s:
+            sender = s.get(EmailSender, sender_id)
+        monkeypatch.setattr(email_outreach, "get_next_eligible_sender", lambda: (sender, ""))
+        monkeypatch.setattr(email_queue, "Session", test_session_factory)
+        monkeypatch.setattr(email_queue, "get_next_eligible_sender", lambda: (sender, ""))
+        monkeypatch.setattr(
+            email_sender,
+            "send_email_via_sender",
+            lambda **kwargs: (True, "SMTP accepted"),
+        )
+        monkeypatch.setattr(
+            email_queue,
+            "send_email_via_sender",
+            lambda *args, **kwargs: (True, "SMTP accepted"),
+        )
+
+        result = email_outreach.send_queued_campaign_emails(campaign_id)
+        assert result["sent"] == 1
+        assert result["failed"] == 0
+        stats = email_outreach.get_campaign_email_stats(campaign_id)
+        assert stats["total_logs"] == 1
+        assert stats["sent"] == 1
+        assert stats["failed"] == 0
+        assert stats["pending"] == 0
+        assert stats["queued"] == 0
+    finally:
+        test_engine.dispose()
 
 
 class TestEmailManager:
@@ -200,6 +319,22 @@ smtp.outlook.com,587,starttls,test@outlook.com,apppass456,Test2,test2@example.co
         assert sender is not None
         assert error == ""
         assert sender.id is not None
+
+    def test_create_sender_records_verified_connection(self, test_session):
+        sender, error = create_sender(
+            smtp_host="smtp.verified.example.com",
+            smtp_port=587,
+            encryption_type="starttls",
+            username="verified@example.com",
+            password="pass123",
+            sender_name="Test",
+            sender_email="verified@example.com",
+            connection_verified=True,
+        )
+
+        assert sender is not None
+        assert error == ""
+        assert sender.health_status == "healthy"
 
     def test_get_sender_safe(self, test_session):
         """Test safe sender retrieval (no plaintext password)."""
@@ -317,6 +452,275 @@ class TestRoundRobin:
         assert success is True
 
 
+@pytest.fixture
+def environment_smtp(monkeypatch):
+    from backend import email_sender
+
+    monkeypatch.setattr(email_sender, "_environment_sender_cache", None)
+    monkeypatch.setenv("SMTP_ENV_ENABLED", "true")
+    monkeypatch.setenv("SMTP_ENV_HOST", "smtp.example.com")
+    monkeypatch.setenv("SMTP_ENV_PORT", "587")
+    monkeypatch.setenv("SMTP_ENV_ENCRYPTION_TYPE", "starttls")
+    monkeypatch.setenv("SMTP_ENV_USERNAME", "environment-test@example.com")
+    monkeypatch.setenv("SMTP_ENV_PASSWORD", "dummy-environment-password")
+    monkeypatch.setenv("SMTP_ENV_SENDER_EMAIL", "environment-test@example.com")
+    monkeypatch.setenv("SMTP_ENV_SENDER_NAME", "Environment Test")
+    monkeypatch.setenv("LEADPILOT_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    reset_encryption_validation()
+    yield email_sender
+    reset_encryption_validation()
+
+
+class TestEnvironmentSMTP:
+    def test_environment_sender_requires_explicit_enable(self, environment_smtp, monkeypatch):
+        monkeypatch.setenv("SMTP_ENV_ENABLED", "false")
+
+        with patch.object(environment_smtp, "test_smtp_connection") as connection_test:
+            sender, error = environment_smtp.get_next_eligible_sender()
+
+        assert sender is None
+        assert error == "No eligible senders configured"
+        connection_test.assert_not_called()
+
+    def test_environment_sender_requires_complete_configuration(
+        self, environment_smtp, monkeypatch
+    ):
+        monkeypatch.delenv("SMTP_ENV_PASSWORD")
+
+        with patch.object(environment_smtp, "test_smtp_connection") as connection_test:
+            sender, error = environment_smtp.get_next_eligible_sender()
+
+        assert sender is None
+        assert "SMTP_ENV_PASSWORD" in error
+        connection_test.assert_not_called()
+
+    def test_environment_sender_is_tested_and_not_persisted(self, environment_smtp, test_session):
+        before_count = test_session.query(EmailSender).count()
+        with patch.object(environment_smtp, "test_smtp_connection", return_value=(True, "")) as connection_test:
+            with patch.object(environment_smtp, "send_smtp_email") as email_send:
+                sender, error = environment_smtp.get_next_eligible_sender()
+
+        assert error == ""
+        assert sender is not None
+        assert sender.id is None
+        assert sender.health_status == "healthy"
+        assert sender.encrypted_password != "dummy-environment-password"
+        assert decrypt_key(sender.encrypted_password) == "dummy-environment-password"
+        assert test_session.query(EmailSender).count() == before_count
+        connection_test.assert_called_once()
+        email_send.assert_not_called()
+
+    def test_environment_sender_does_not_change_database_round_robin(
+        self, environment_smtp, test_session
+    ):
+        database_senders = []
+        for index in (1, 2):
+            database_sender, error = create_sender(
+                smtp_host=f"smtp{index}.database.example.com",
+                smtp_port=587,
+                encryption_type="starttls",
+                username=f"database-test{index}@example.com",
+                password=f"existing-database-password{index}",
+                sender_name=f"Database Test {index}",
+                sender_email=f"database-test{index}@example.com",
+                priority=index,
+                connection_verified=True,
+            )
+            assert error == ""
+            database_senders.append(database_sender)
+            database_sender.production_active = True
+            test_session.merge(database_sender)
+        test_session.commit()
+        stored_passwords = {
+            sender.id: sender.encrypted_password for sender in database_senders
+        }
+
+        rotation = test_session.query(SMTPRotationState).filter_by(name="default").first()
+        if rotation:
+            rotation.last_sender_id = None
+            test_session.commit()
+
+        with patch.object(environment_smtp, "test_smtp_connection") as connection_test:
+            selected = [
+                environment_smtp.get_next_eligible_sender()[0]
+                for _ in range(2)
+            ]
+
+        assert [sender.id for sender in selected] == [sender.id for sender in database_senders]
+        connection_test.assert_not_called()
+        assert {
+            sender.id: test_session.get(EmailSender, sender.id).encrypted_password
+            for sender in database_senders
+        } == stored_passwords
+
+    def test_failed_connection_does_not_create_healthy_environment_sender(
+        self, environment_smtp, caplog
+    ):
+        with caplog.at_level("DEBUG"):
+            with patch.object(
+                environment_smtp,
+                "test_smtp_connection",
+                return_value=(False, "Authentication failed"),
+            ):
+                sender, error = environment_smtp.get_next_eligible_sender()
+
+        assert sender is None
+        assert error == "Environment SMTP connection validation failed"
+        assert "dummy-environment-password" not in error
+        assert "dummy-environment-password" not in caplog.text
+        assert environment_smtp._environment_sender_cache is None
+
+    def _create_queue_item(self, test_session):
+        suffix = uuid.uuid4().hex
+        source_campaign = Campaign(name=f"Environment Queue Source {suffix}")
+        test_session.add(source_campaign)
+        test_session.flush()
+        lead = Lead(
+            campaign_id=source_campaign.id,
+            business_name=f"Environment Queue Lead {suffix}",
+            email=f"{suffix}@example.com",
+        )
+        test_session.add(lead)
+        email_campaign = EmailCampaign(
+            name=f"Environment Queue {suffix}",
+            status="running",
+            total_leads=1,
+            queued_count=1,
+        )
+        test_session.add(email_campaign)
+        test_session.flush()
+        queue = EmailQueue(
+            campaign_id=email_campaign.id,
+            lead_id=lead.id,
+            recipient_email=lead.email,
+            subject="Mocked test",
+            body="This message is never sent.",
+            status="pending",
+        )
+        test_session.add(queue)
+        test_session.commit()
+        return {
+            "id": queue.id,
+            "campaign_id": email_campaign.id,
+            "lead_id": lead.id,
+            "recipient_email": queue.recipient_email,
+            "subject": queue.subject,
+            "body": queue.body,
+            "attempt_count": queue.attempt_count,
+            "max_attempts": queue.max_attempts,
+        }
+
+    def _guard_sender_lookups(self, monkeypatch):
+        original_get = OrmSession.get
+
+        def guarded_get(session, entity, identity, *args, **kwargs):
+            assert entity is not EmailSender or identity is not None
+            return original_get(session, entity, identity, *args, **kwargs)
+
+        monkeypatch.setattr(OrmSession, "get", guarded_get)
+
+    def test_environment_sender_completes_queue_without_database_sender(
+        self, environment_smtp, test_session, monkeypatch
+    ):
+        email_data = self._create_queue_item(test_session)
+        self._guard_sender_lookups(monkeypatch)
+
+        with patch.object(environment_smtp, "test_smtp_connection", return_value=(True, "")):
+            with patch.object(environment_smtp, "send_smtp_email", return_value=(True, "SMTP accepted")):
+                success, message = process_email(email_data)
+
+        test_session.expire_all()
+        queue = test_session.get(EmailQueue, email_data["id"])
+        log = test_session.query(EmailLog).filter_by(campaign_id=email_data["campaign_id"]).one()
+        campaign = test_session.get(EmailCampaign, email_data["campaign_id"])
+
+        assert success is True
+        assert message == "Email sent successfully"
+        assert queue.status == "sent"
+        assert queue.sender_id is None
+        assert log.status == "sent"
+        assert log.sender_id is None
+        assert campaign.sent_count == 1
+        assert campaign.queued_count == 0
+        assert test_session.query(EmailSender).count() == 0
+        assert environment_smtp._environment_sender_cache.health_status == "healthy"
+
+    def test_environment_authentication_failure_is_permanent_and_not_persisted(
+        self, environment_smtp, test_session, monkeypatch
+    ):
+        email_data = self._create_queue_item(test_session)
+        self._guard_sender_lookups(monkeypatch)
+
+        with patch.object(environment_smtp, "test_smtp_connection", return_value=(True, "")):
+            with patch.object(
+                environment_smtp,
+                "send_smtp_email",
+                return_value=(False, "SMTP authentication failed; check the configured username and password."),
+            ):
+                success, message = process_email(email_data)
+
+        test_session.expire_all()
+        queue = test_session.get(EmailQueue, email_data["id"])
+        campaign = test_session.get(EmailCampaign, email_data["campaign_id"])
+
+        assert success is False
+        assert "Permanent credential failure" in message
+        assert queue.status == "failed"
+        assert queue.attempt_count == 1
+        assert campaign.failed_count == 1
+        assert campaign.queued_count == 0
+        assert test_session.query(EmailSender).count() == 0
+        assert environment_smtp._environment_sender_cache.health_status == "credentials_invalid"
+        sender, error = environment_smtp.get_next_eligible_sender()
+        assert sender is None
+        assert "failed authentication" in error
+
+    def test_environment_network_failure_keeps_retry_backoff(
+        self, environment_smtp, test_session
+    ):
+        email_data = self._create_queue_item(test_session)
+
+        with patch.object(environment_smtp, "test_smtp_connection", return_value=(True, "")):
+            with patch.object(
+                environment_smtp,
+                "send_smtp_email",
+                return_value=(False, "Send failed: Connection timed out"),
+            ):
+                success, _ = process_email(email_data)
+
+        test_session.expire_all()
+        queue = test_session.get(EmailQueue, email_data["id"])
+
+        assert success is False
+        assert queue.status == "retry_scheduled"
+        assert queue.retry_at is not None
+        assert environment_smtp._environment_sender_cache.health_status == "healthy"
+        assert test_session.query(EmailSender).count() == 0
+
+
+def test_smtp_send_authentication_errors_are_redacted():
+    smtp = Mock()
+    smtp.login.side_effect = smtplib.SMTPAuthenticationError(535, b"dummy-password-detail")
+
+    with patch("backend.email_service.smtplib.SMTP", return_value=smtp):
+        success, error = send_smtp_email(
+            "smtp.example.com",
+            587,
+            "starttls",
+            "test@example.com",
+            "dummy-password",
+            "test@example.com",
+            "Test",
+            "recipient@example.com",
+            "Test",
+            "This message is not sent.",
+        )
+
+    assert success is False
+    assert error == "SMTP authentication failed; check the configured username and password."
+    assert "dummy-password" not in error
+
+
 class TestCampaignManager:
     """Test campaign lifecycle."""
 
@@ -390,6 +794,7 @@ class TestCampaignManager:
         with Session() as s:
             c = s.get(EmailCampaign, camp.id)
             assert c.status == "stopped"
+            assert c.queued_count == 0
 
     def test_get_campaign_stats(self, test_session):
         """Test campaign statistics."""
@@ -425,7 +830,7 @@ class TestEmailQueue:
         test_session.commit()
 
         lead = Lead(
-            campaign_id=1,
+            campaign=Campaign(name="Queue status source campaign"),
             business_name="Test",
             email="test@example.com",
         )
@@ -478,7 +883,7 @@ class TestIntegration:
 
         # Create leads
         lead = Lead(
-            campaign_id=1,
+            campaign=Campaign(name="Integration source campaign"),
             business_name="ACME Corp",
             email="contact@acme.com",
         )

@@ -30,6 +30,10 @@
         <div style="font-size:24px;font-weight:600;color:#333" id="stat-with-email">0</div>
         <div style="font-size:12px;color:#666;margin-top:4px">With Email</div>
       </div>
+      <div style="background:#fff8e1;padding:16px;border-radius:8px;text-align:center">
+        <div style="font-size:24px;font-weight:600;color:#795548" id="stat-without-email">0</div>
+        <div style="font-size:12px;color:#666;margin-top:4px">Without Email</div>
+      </div>
       <div style="background:#f5f5f5;padding:16px;border-radius:8px;text-align:center">
         <div style="font-size:24px;font-weight:600;color:#333" id="stat-with-intel">0</div>
         <div style="font-size:12px;color:#666;margin-top:4px">With Intelligence</div>
@@ -41,6 +45,14 @@
       <div style="background:#fff3e0;padding:16px;border-radius:8px;text-align:center">
         <div style="font-size:24px;font-weight:600;color:#e65100" id="stat-pending">0</div>
         <div style="font-size:12px;color:#666;margin-top:4px">Pending</div>
+      </div>
+      <div style="background:#f3e5f5;padding:16px;border-radius:8px;text-align:center">
+        <div style="font-size:24px;font-weight:600;color:#6a1b9a" id="stat-queued">0</div>
+        <div style="font-size:12px;color:#666;margin-top:4px">Queued</div>
+      </div>
+      <div style="background:#eeeeee;padding:16px;border-radius:8px;text-align:center">
+        <div style="font-size:24px;font-weight:600;color:#424242" id="stat-skipped">0</div>
+        <div style="font-size:12px;color:#666;margin-top:4px">Skipped</div>
       </div>
       <div style="background:#ffebee;padding:16px;border-radius:8px;text-align:center">
         <div style="font-size:24px;font-weight:600;color:#c62828" id="stat-failed">0</div>
@@ -138,9 +150,12 @@ async function refreshStats() {
     // Update stats display
     document.getElementById('stat-total').textContent = leads.total || 0;
     document.getElementById('stat-with-email').textContent = leads.leads.filter(l => l.has_email).length;
+    document.getElementById('stat-without-email').textContent = stats.without_email || 0;
     document.getElementById('stat-with-intel').textContent = leads.leads.filter(l => l.has_intelligence).length;
     document.getElementById('stat-sent').textContent = stats.sent || 0;
     document.getElementById('stat-pending').textContent = stats.pending || 0;
+    document.getElementById('stat-queued').textContent = stats.queued || 0;
+    document.getElementById('stat-skipped').textContent = stats.skipped || 0;
     document.getElementById('stat-failed').textContent = stats.failed || 0;
     
     // Enable/disable buttons

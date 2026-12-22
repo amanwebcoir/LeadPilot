@@ -25,10 +25,10 @@ except Exception as e:
 
 # 2. Check database
 print("\n[2/6] Checking database...")
-from backend.db import engine, Base, Session
+from backend.db import engine, Base, Session, initialize_database
 from sqlalchemy import text
 try:
-    Base.metadata.create_all(engine)
+    initialize_database()
     with engine.connect() as conn:
         conn.execute(text("SELECT 1"))
     print("✓ Database created and accessible")

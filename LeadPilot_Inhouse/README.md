@@ -9,7 +9,7 @@ A modular, single-company LeadPilot workspace focused on concurrent Google Maps 
 - Lead database with search, rating display, status updates, campaign filters, and CSV export
 - Lead enrichment (website email & phone extraction)
 - Lead intelligence: website audit (SEO/CTA/viewport/HTTPS/alt checks) and Groq AI summary
-- Personalized outreach drafts and campaign-wise CSV export
+- AI-personalized outreach drafts, campaign-wise CSV export, and SMTP email sending with delivery logs
 - Settings and live connection status
 
 ## Run on Windows PowerShell
@@ -17,15 +17,62 @@ A modular, single-company LeadPilot workspace focused on concurrent Google Maps 
 python -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-copy .env.example .env
-# Add SERPER_API_KEY and GROQ_API_KEY to .env
+# Create .env locally and set the API keys, existing persistent encryption key,
+# and LEADPILOT_SESSION_SECRET described below.
+python -m backend.auth_cli create-user
 uvicorn app:app --reload
 ```
 Open http://127.0.0.1:8000
 
 > Note: After editing `.env`, restart the `uvicorn` process so the new values take effect.
+> Set `LEADPILOT_ENCRYPTION_KEY` before adding SMTP accounts; it protects stored SMTP passwords and must remain stable across restarts.
 
 ## Environment
-`SERPER_API_KEY`, `GROQ_API_KEY`, `GROQ_MODEL` (default `openai/gpt-oss-20b`), `DATABASE_URL`, `COMPANY_NAME`.
+`SERPER_API_KEY`, `GROQ_API_KEY`, `GROQ_MODEL`, `LEADPILOT_ENCRYPTION_KEY`, `LEADPILOT_SESSION_SECRET`, `LEADPILOT_SESSION_COOKIE_SECURE`, `LEADPILOT_TESTING_AUTH_BYPASS`, `DATABASE_URL`, `COMPANY_NAME`.
 
-This is an in-house single-tenant app. It prepares outreach drafts and exports them; it does not send email.
+Authentication requires a private `LEADPILOT_SESSION_SECRET` (at least 32 characters). Generate and save it locally:
+
+```powershell
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+
+Keep `LEADPILOT_SESSION_COOKIE_SECURE=true` (the default) for HTTPS. For loopback-only HTTP development, set it to `false`; never use that setting on a network-facing deployment. Create the first login account interactively with `python -m backend.auth_cli create-user`. If hidden terminal input is unavailable, use `python -m backend.auth_cli create-user --generate`; it creates a unique username and strong password and displays that password once. No default account or password is created.
+
+All pages and APIs require login except `/login` and static assets. Browser mutations require a CSRF token. For isolated local testing only, set the bypass in PowerShell before starting LeadPilot:
+
+```powershell
+$env:LEADPILOT_TESTING_AUTH_BYPASS = "true"
+python -m uvicorn app:app --reload
+```
+
+The bypass applies only to direct loopback connections without proxy-forwarding headers; other requests still require authentication and CSRF. If no session secret is configured, this mode uses a random per-process secret. Do not enable this on a shared or production deployment. Set the value to `"false"` or remove it from the process environment to restore normal authentication. If you have existing SMTP passwords or AI keys stored in the database, keep the current `LEADPILOT_ENCRYPTION_KEY` unchanged.
+
+For an optional local SMTP fallback, add the following to `.env` and set `SMTP_ENV_ENABLED=true` only when you want to use it:
+
+```dotenv
+SMTP_ENV_ENABLED=false
+SMTP_ENV_HOST=smtp.gmail.com
+SMTP_ENV_PORT=587
+SMTP_ENV_ENCRYPTION_TYPE=starttls
+SMTP_ENV_USERNAME=your-address@gmail.com
+SMTP_ENV_PASSWORD=your-provider-app-password
+SMTP_ENV_SENDER_EMAIL=your-address@gmail.com
+SMTP_ENV_SENDER_NAME=LeadPilot Local Test
+```
+
+Restart LeadPilot after changing `.env`. The environment sender is used only when no healthy database sender is eligible; database sender records and their round-robin are unchanged. Its SMTP connection is tested before it is treated as healthy. The environment password is not written to the database, and this option does not enqueue a test email. The existing background worker can process already-pending messages, so ensure only intended recipients are queued while the fallback is enabled. Keep `.env` private and do not change `LEADPILOT_ENCRYPTION_KEY`.
+
+## Send email
+1. Sign in, then configure your SMTP credentials in **Settings**.
+2. In **Settings**, add an SMTP account and use **Activate** after its connection test succeeds.
+3. Ensure campaign leads have email addresses and website intelligence.
+4. In **Outreach Studio**, choose a campaign, select **Generate All Emails**, then **Send All**.
+5. Check the delivery logs in Outreach Studio for sent or failed messages.
+
+SMTP accounts are inactive until explicitly activated. Use an app password where your mail provider requires one. This is an in-house, single-tenant application; send only to appropriate recipients and follow your provider's sending policies.
+
+Email queue items are atomically claimed by a worker; abandoned processing claims become eligible for recovery after 15 minutes. SMTP cannot guarantee exactly-once delivery if the provider accepts a message but the connection fails before LeadPilot receives confirmation. In that ambiguous case, retry/recovery may cause a duplicate, so review delivery logs and reconcile with the SMTP provider.
+
+Interrupted Google Maps scrapes preserve already saved leads and page progress, deduplicate results on replay, and resume queued work at application startup. Interrupted AI pipeline jobs retain completed-lead checkpoints and remain paused until an operator resumes them.
+
+Outreach statistics distinguish the number of queue records actually created from skipped leads and source leads without email addresses.

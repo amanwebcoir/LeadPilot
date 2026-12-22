@@ -58,8 +58,8 @@ def test_smtp_connection(
         server.quit()
 
         return True, ""
-    except smtplib.SMTPAuthenticationError as e:
-        return False, f"Authentication failed: {str(e)[:100]}"
+    except smtplib.SMTPAuthenticationError:
+        return False, "Authentication failed. Check the configured SMTP credentials."
     except smtplib.SMTPException as e:
         return False, f"SMTP error: {str(e)[:100]}"
     except socket.timeout:
@@ -111,6 +111,8 @@ def send_smtp_email(
         server.quit()
 
         return True, "SMTP accepted"
+    except smtplib.SMTPAuthenticationError:
+        return False, "SMTP authentication failed; check the configured username and password."
     except smtplib.SMTPException as e:
         error_msg = f"SMTP error: {str(e)[:200]}"
         return False, error_msg

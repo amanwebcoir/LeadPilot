@@ -100,7 +100,7 @@
     <div class="setting">
       <span>Database</span>
       <b class="{{ 'ok' if db_ok else 'warn' }}">● {{ 'Connected' if db_ok else 'Connection failed' }}</b>
-      <small>{{ db_error or db_url }}</small>
+      <small>{{ db_error or db_url_display }}</small>
     </div>
     <div class="setting">
       <span>Google Maps (Serper Maps API)</span>
@@ -115,10 +115,12 @@
   </div>
   <hr>
   <h3>Environment variables</h3>
-  <pre>GROQ_API_KEY=your_key           # legacy single-key fallback
+  <pre>LEADPILOT_SESSION_SECRET=&lt;private secret, at least 32 characters&gt;
+LEADPILOT_SESSION_COOKIE_SECURE=true  # set false only for loopback HTTP development
+GROQ_API_KEY=your_key           # legacy single-key fallback
 GROQ_MODEL=openai/gpt-oss-20b
 SERPER_API_KEY=your_key
-LEADPILOT_ENCRYPTION_KEY=&lt;base64 fernet key&gt;  # generated on first run if absent</pre>
+LEADPILOT_ENCRYPTION_KEY=&lt;existing persistent key&gt;  # required; never rotate after storing credentials</pre>
   <p class="muted">Single-company deployment. Leads are scraped exclusively from Google Maps. Keep <code>.env</code> private and do not commit API keys.</p>
 </section>
 
@@ -596,7 +598,7 @@ async function loadSmtpSenders() {
               <td><small>${s.hourly_limit}/h · ${s.daily_limit}/d</small></td>
               <td class="rowactions">
                 <button class="smallbtn secondary" onclick="testSender(${s.id}, this)">Test</button>
-                <button class="smallbtn secondary" onclick="toggleSenderActive(${s.id}, ${s.production_active})">
+                <button class="smallbtn secondary" onclick="toggleSenderActive(${s.id}, ${s.production_active}, this)">
                   ${s.production_active ? 'Deactivate' : 'Activate'}
                 </button>
                 <button class="smallbtn danger" onclick="deleteSender(${s.id}, this)">Delete</button>
@@ -693,34 +695,23 @@ async function testSender(senderId, btn) {
   }
 }
 
-async function toggleSenderActive(senderId, currentActive) {
-  const btn = event.target;
+async function toggleSenderActive(senderId, currentActive, btn) {
   btn.disabled = true;
   
   try {
-    const res = await fetch(`/api/email/senders/${senderId}/update`, {
-      method: 'POST',
-      body: new FormData(Object.assign(document.createElement('form'), {
-        elements: [
-          { name: 'production_active', value: !currentActive }
-        ]
-      }))
-    });
-    
-    // Simpler approach: just reload
     const data = new FormData();
     data.append('production_active', !currentActive);
-    const res2 = await fetch(`/api/email/senders/${senderId}/update`, { method: 'POST', body: data });
+    const res = await fetch(`/api/email/senders/${senderId}/update`, { method: 'POST', body: data });
     
-    if (res2.ok) {
+    if (res.ok) {
       showToast(`✓ ${!currentActive ? 'Activated' : 'Deactivated'}`, true);
       setTimeout(() => loadSmtpSenders(), 300);
     } else {
-      showToast('Error updating sender', false);
-      btn.disabled = false;
+      const result = await res.json();
+      throw new Error(result.error || 'Failed to update sender');
     }
   } catch (e) {
-    showToast(`Request failed: ${e}`, false);
+    showToast(`Request failed: ${e.message || e}`, false);
     btn.disabled = false;
   }
 }

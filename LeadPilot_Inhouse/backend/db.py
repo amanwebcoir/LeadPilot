@@ -6,6 +6,7 @@ from sqlalchemy import (
     event,
     inspect,
     text,
+    Boolean,
     String,
     Text,
     Integer,
@@ -55,6 +56,16 @@ Session = sessionmaker(bind=engine, expire_on_commit=False)
 
 class Base(DeclarativeBase):
     pass
+
+
+class AppUser(Base):
+    __tablename__ = "app_users"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    username: Mapped[str] = mapped_column(String(120), unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 
 class Campaign(Base):
@@ -107,6 +118,9 @@ class ScrapeJob(Base):
     saved_count: Mapped[int] = mapped_column(Integer, default=0)
     skipped_count: Mapped[int] = mapped_column(Integer, default=0)
     error: Mapped[str] = mapped_column(Text, default="")
+    progress_json: Mapped[str] = mapped_column(Text, default="[]")
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    claim_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -129,6 +143,8 @@ class PipelineJob(Base):
     lead_ids_json: Mapped[str] = mapped_column(Text, default="[]")
     completed_ids_json: Mapped[str] = mapped_column(Text, default="[]")
     error: Mapped[str] = mapped_column(Text, default="")
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    claim_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -155,25 +171,101 @@ class IntelligenceReport(Base):
     lead = relationship("Lead")
 
 
-def _migrate_sqlite() -> None:
-    """Safely add newly introduced columns to existing SQLite tables."""
-    if not URL.startswith("sqlite"):
-        return
-    insp = inspect(engine)
-    tables = set(insp.get_table_names())
-    migrations: list[tuple[str, str, str]] = [
-        ("leads", "rating", "ALTER TABLE leads ADD COLUMN rating FLOAT DEFAULT 0.0"),
-        ("leads", "reviews", "ALTER TABLE leads ADD COLUMN reviews INTEGER DEFAULT 0"),
-        ("leads", "place_id", "ALTER TABLE leads ADD COLUMN place_id VARCHAR(200) DEFAULT ''"),
-        ("pipeline_jobs", "lead_ids_json", "ALTER TABLE pipeline_jobs ADD COLUMN lead_ids_json TEXT DEFAULT '[]'"),
-        ("pipeline_jobs", "completed_ids_json", "ALTER TABLE pipeline_jobs ADD COLUMN completed_ids_json TEXT DEFAULT '[]'"),
-    ]
-    existing_by_table = {t: {c["name"] for c in insp.get_columns(t)} for t in ("leads", "pipeline_jobs") if t in tables}
+def _run_schema_migrations() -> None:
+    """Apply versioned, additive schema migrations without dropping existing data."""
+    migrations: dict[int, list[tuple[str, str, str]]] = {
+        1: [
+            ("leads", "rating", "ALTER TABLE leads ADD COLUMN rating FLOAT DEFAULT 0.0"),
+            ("leads", "reviews", "ALTER TABLE leads ADD COLUMN reviews INTEGER DEFAULT 0"),
+            ("leads", "place_id", "ALTER TABLE leads ADD COLUMN place_id VARCHAR(200) DEFAULT ''"),
+            (
+                "pipeline_jobs",
+                "lead_ids_json",
+                "ALTER TABLE pipeline_jobs ADD COLUMN lead_ids_json TEXT DEFAULT '[]'",
+            ),
+            (
+                "pipeline_jobs",
+                "completed_ids_json",
+                "ALTER TABLE pipeline_jobs ADD COLUMN completed_ids_json TEXT DEFAULT '[]'",
+            ),
+            (
+                "email_campaigns",
+                "source_campaign_id",
+                "ALTER TABLE email_campaigns ADD COLUMN source_campaign_id INTEGER "
+                "REFERENCES campaigns(id) ON DELETE SET NULL",
+            ),
+            ("email_queue", "claimed_at", "ALTER TABLE email_queue ADD COLUMN claimed_at TIMESTAMP"),
+            ("email_queue", "claim_token", "ALTER TABLE email_queue ADD COLUMN claim_token VARCHAR(64)"),
+            (
+                "email_campaigns",
+                "skipped_count",
+                "ALTER TABLE email_campaigns ADD COLUMN skipped_count INTEGER DEFAULT 0",
+            ),
+            (
+                "email_campaigns",
+                "no_email_count",
+                "ALTER TABLE email_campaigns ADD COLUMN no_email_count INTEGER DEFAULT 0",
+            ),
+            (
+                "scrape_jobs",
+                "progress_json",
+                "ALTER TABLE scrape_jobs ADD COLUMN progress_json TEXT DEFAULT '[]'",
+            ),
+            ("scrape_jobs", "claimed_at", "ALTER TABLE scrape_jobs ADD COLUMN claimed_at TIMESTAMP"),
+            ("scrape_jobs", "claim_token", "ALTER TABLE scrape_jobs ADD COLUMN claim_token VARCHAR(64)"),
+            ("pipeline_jobs", "claimed_at", "ALTER TABLE pipeline_jobs ADD COLUMN claimed_at TIMESTAMP"),
+            ("pipeline_jobs", "claim_token", "ALTER TABLE pipeline_jobs ADD COLUMN claim_token VARCHAR(64)"),
+        ],
+    }
+
     with engine.begin() as conn:
-        for table, col, ddl in migrations:
-            if table in existing_by_table and col not in existing_by_table[table]:
-                conn.execute(text(ddl))
+        conn.execute(
+            text(
+                "CREATE TABLE IF NOT EXISTS leadpilot_schema_migrations "
+                "(version INTEGER PRIMARY KEY, applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+            )
+        )
+        applied = {
+            row[0]
+            for row in conn.execute(
+                text("SELECT version FROM leadpilot_schema_migrations")
+            ).all()
+        }
+
+        for version in sorted(migrations):
+            if version in applied:
+                continue
+            inspector = inspect(conn)
+            existing_tables = set(inspector.get_table_names())
+            existing_columns = {
+                table: {column["name"] for column in inspector.get_columns(table)}
+                for table in {name for name, _, _ in migrations[version]}
+                if table in existing_tables
+            }
+            for table, column, ddl in migrations[version]:
+                if table in existing_columns and column not in existing_columns[table]:
+                    conn.execute(text(ddl))
+                    existing_columns[table].add(column)
+
+            if "email_campaigns" in existing_tables:
+                conn.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_email_campaigns_source_campaign_id "
+                        "ON email_campaigns (source_campaign_id)"
+                    )
+                )
+            conn.execute(
+                text(
+                    "INSERT INTO leadpilot_schema_migrations (version) VALUES (:version)"
+                ),
+                {"version": version},
+            )
 
 
-Base.metadata.create_all(engine)
-_migrate_sqlite()
+def initialize_database() -> None:
+    """Register all application models, create missing tables, and migrate additively."""
+    from backend import ai_models as _ai_models_module  # noqa: F401
+    from backend import email_models as _email_models_module  # noqa: F401
+
+    Base.metadata.create_all(engine)
+    _run_schema_migrations()

@@ -1,9 +1,10 @@
 import json
+import secrets
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select, update
 
 from backend.db import Campaign, IntelligenceReport, Lead, PipelineJob, ScrapeJob, Session
 from backend.services import audit_site, enrich_site, generate_outreach_email, scrape_google_maps
@@ -17,6 +18,8 @@ _lock = threading.Lock()
 # Maps pipeline_job_id -> "run" | "pause" | "stop"
 _pipeline_signals: dict[int, str] = {}
 _active_pipeline_ids: set[int] = set()
+_SCRAPE_LOCK_TIMEOUT = timedelta(minutes=5)
+_PIPELINE_LOCK_TIMEOUT = timedelta(minutes=30)
 
 
 def _utcnow() -> datetime:
@@ -28,6 +31,14 @@ def _load_id_list(raw: str | None) -> list[int]:
         vals = json.loads(raw or "[]")
         return [int(v) for v in vals]
     except Exception:
+        return []
+
+
+def _load_string_list(raw: str | None) -> list[str]:
+    try:
+        values = json.loads(raw or "[]")
+        return [value for value in values if isinstance(value, str)]
+    except (TypeError, ValueError):
         return []
 
 
@@ -65,16 +76,35 @@ def save_intelligence_report(session, lead_id: int, audit: dict, score: int) -> 
 
 
 def mark_stale_jobs_failed() -> None:
-    """Reset scrape jobs and safely pause unfinished pipeline jobs after a server restart."""
+    """Recover expired scrape claims and safely pause unfinished pipeline jobs."""
     now = _utcnow()
+    scrape_expired_before = now - _SCRAPE_LOCK_TIMEOUT
+    pipeline_expired_before = now - _PIPELINE_LOCK_TIMEOUT
     with Session() as s:
-        stale_scrapes = s.scalars(select(ScrapeJob).where(ScrapeJob.status.in_(["queued", "running"]))).all()
+        stale_scrapes = s.scalars(
+            select(ScrapeJob).where(
+                ScrapeJob.status == "running",
+                or_(
+                    ScrapeJob.claimed_at.is_(None),
+                    ScrapeJob.claimed_at <= scrape_expired_before,
+                ),
+            )
+        ).all()
         for j in stale_scrapes:
-            j.status = "failed"
-            j.error = "Interrupted by server restart."
-            j.finished_at = now
+            j.status = "queued"
+            j.error = "Recovered after interruption; saved leads are preserved."
+            j.claimed_at = None
+            j.claim_token = None
 
-        stale_pipes = s.scalars(select(PipelineJob).where(PipelineJob.status.in_(["queued", "running"]))).all()
+        stale_pipes = s.scalars(
+            select(PipelineJob).where(
+                PipelineJob.status == "running",
+                or_(
+                    PipelineJob.claimed_at.is_(None),
+                    PipelineJob.claimed_at <= pipeline_expired_before,
+                ),
+            )
+        ).all()
         for p in stale_pipes:
             all_ids = _load_id_list(p.lead_ids_json)
             done_ids = set(_load_id_list(p.completed_ids_json))
@@ -87,21 +117,59 @@ def mark_stale_jobs_failed() -> None:
                 p.status = "completed"
                 p.current_lead = ""
                 p.finished_at = now
+            p.claimed_at = None
+            p.claim_token = None
 
         if stale_scrapes or stale_pipes:
             s.commit()
 
 
-def _execute_scrape_job(job_id: int) -> None:
+def resume_queued_jobs() -> None:
+    """Dispatch queued jobs from this process after acquiring the app startup lock."""
     with Session() as s:
+        scrape_ids = list(
+            s.scalars(select(ScrapeJob.id).where(ScrapeJob.status == "queued")).all()
+        )
+        pipeline_ids = list(
+            s.scalars(select(PipelineJob.id).where(PipelineJob.status == "queued")).all()
+        )
+
+    for job_id in scrape_ids:
+        _scrape_executor.submit(_execute_scrape_job, job_id)
+
+    with _lock:
+        for job_id in pipeline_ids:
+            if job_id in _active_pipeline_ids:
+                continue
+            _pipeline_signals[job_id] = "run"
+            _active_pipeline_ids.add(job_id)
+            _pipeline_executor.submit(_execute_pipeline_job, job_id)
+
+
+def _execute_scrape_job(job_id: int) -> None:
+    now = _utcnow()
+    claim_token = secrets.token_urlsafe(32)
+    with Session() as s:
+        claimed = s.execute(
+            update(ScrapeJob)
+            .where(ScrapeJob.id == job_id, ScrapeJob.status == "queued")
+            .values(status="running", claimed_at=now, claim_token=claim_token)
+            .execution_options(synchronize_session=False)
+        )
+        if claimed.rowcount != 1:
+            return
+        s.commit()
         job = s.get(ScrapeJob, job_id)
         if not job:
             return
         campaign_id = job.campaign_id
         query = job.query
         target = job.target_count
-        job.status = "running"
-        job.started_at = _utcnow()
+        job.started_at = job.started_at or now
+        found_total = job.found_count
+        saved_total = job.saved_count
+        skipped_total = job.skipped_count
+        processed_keys = set(_load_string_list(job.progress_json))
         s.commit()
 
         existing_rows = s.execute(
@@ -110,10 +178,6 @@ def _execute_scrape_job(job_id: int) -> None:
         existing_pids = {pid for pid, _, _ in existing_rows if pid}
         existing_na = {(name.strip().lower(), (addr or "").strip().lower()) for _, name, addr in existing_rows}
 
-    found_total = 0
-    saved_total = 0
-    skipped_total = 0
-
     def save_page(batch: list[dict]) -> None:
         nonlocal found_total, saved_total, skipped_total
         with _lock:
@@ -121,9 +185,17 @@ def _execute_scrape_job(job_id: int) -> None:
                 added_now = 0
                 skipped_now = 0
                 for item in batch:
-                    found_total += 1
                     pid = item.get("place_id") or ""
                     na_key = (item["business_name"].strip().lower(), item["address"].strip().lower())
+                    progress_key = (
+                        f"pid:{pid}"
+                        if pid
+                        else f"na:{na_key[0]}|{na_key[1]}"
+                    )
+                    if progress_key in processed_keys:
+                        continue
+                    processed_keys.add(progress_key)
+                    found_total += 1
                     if (pid and pid in existing_pids) or na_key in existing_na:
                         skipped_now += 1
                         continue
@@ -148,33 +220,40 @@ def _execute_scrape_job(job_id: int) -> None:
                 saved_total += added_now
                 skipped_total += skipped_now
                 job = s.get(ScrapeJob, job_id)
-                if job:
-                    job.found_count = found_total
-                    job.saved_count = saved_total
-                    job.skipped_count = skipped_total
+                if not job or job.claim_token != claim_token or job.status != "running":
+                    raise RuntimeError("Scrape job claim was lost.")
+                job.found_count = found_total
+                job.saved_count = saved_total
+                job.skipped_count = skipped_total
+                job.progress_json = json.dumps(sorted(processed_keys))
+                job.claimed_at = _utcnow()
                 s.commit()
 
     try:
         scrape_google_maps(query=query, limit=target, on_page=save_page)
         with Session() as s:
             job = s.get(ScrapeJob, job_id)
-            if job:
+            if job and job.claim_token == claim_token:
                 job.status = "completed"
                 job.found_count = found_total
                 job.saved_count = saved_total
                 job.skipped_count = skipped_total
                 job.finished_at = _utcnow()
+                job.claimed_at = None
+                job.claim_token = None
                 s.commit()
     except Exception as e:
         with Session() as s:
             job = s.get(ScrapeJob, job_id)
-            if job:
+            if job and job.claim_token == claim_token:
                 job.status = "failed"
                 job.found_count = found_total
                 job.saved_count = saved_total
                 job.skipped_count = skipped_total
                 job.error = str(e)
                 job.finished_at = _utcnow()
+                job.claimed_at = None
+                job.claim_token = None
                 s.commit()
 
 
@@ -322,8 +401,20 @@ def _process_lead(lead_id: int, mode: str) -> tuple[bool, str, str]:
 
 
 def _execute_pipeline_job(job_id: int) -> None:
+    claim_token = secrets.token_urlsafe(32)
+    claimed_at = _utcnow()
     with _lock:
         with Session() as s:
+            claimed = s.execute(
+                update(PipelineJob)
+                .where(PipelineJob.id == job_id, PipelineJob.status == "queued")
+                .values(status="running", claimed_at=claimed_at, claim_token=claim_token)
+                .execution_options(synchronize_session=False)
+            )
+            if claimed.rowcount != 1:
+                _active_pipeline_ids.discard(job_id)
+                return
+            s.commit()
             job = s.get(PipelineJob, job_id)
             if not job:
                 return
@@ -331,6 +422,8 @@ def _execute_pipeline_job(job_id: int) -> None:
                 target_status = "paused" if _pipeline_signals[job_id] == "pause" else "stopped"
                 job.status = target_status
                 job.current_lead = ""
+                job.claimed_at = None
+                job.claim_token = None
                 if target_status == "stopped":
                     job.finished_at = _utcnow()
                 s.commit()
@@ -351,11 +444,12 @@ def _execute_pipeline_job(job_id: int) -> None:
                 job.status = "completed"
                 job.current_lead = ""
                 job.finished_at = _utcnow()
+                job.claimed_at = None
+                job.claim_token = None
                 s.commit()
                 _active_pipeline_ids.discard(job_id)
                 return
 
-            job.status = "running"
             if not job.started_at:
                 job.started_at = _utcnow()
             job.total_count = len(all_ids)
@@ -382,7 +476,7 @@ def _execute_pipeline_job(job_id: int) -> None:
                 with _lock:
                     with Session() as s:
                         job = s.get(PipelineJob, job_id)
-                        if job:
+                        if job and job.claim_token == claim_token:
                             names = list(
                                 s.scalars(select(Lead.business_name).where(Lead.id.in_(chunk))).all()
                             )
@@ -408,11 +502,12 @@ def _execute_pipeline_job(job_id: int) -> None:
                     with _lock:
                         with Session() as s:
                             job = s.get(PipelineJob, job_id)
-                            if job:
+                            if job and job.claim_token == claim_token:
                                 job.done_count = done
                                 job.success_count = succeeded
                                 job.failed_count = failed
                                 job.completed_ids_json = json.dumps(completed_ids)
+                                job.claimed_at = _utcnow()
                                 if last_err:
                                     job.error = last_err[:500]
                                 s.commit()
@@ -421,7 +516,7 @@ def _execute_pipeline_job(job_id: int) -> None:
             sig = signal_triggered or _pipeline_signals.get(job_id, "run")
             with Session() as s:
                 job = s.get(PipelineJob, job_id)
-                if job:
+                if job and job.claim_token == claim_token:
                     job.done_count = done
                     job.success_count = succeeded
                     job.failed_count = failed
@@ -440,6 +535,8 @@ def _execute_pipeline_job(job_id: int) -> None:
                     else:
                         job.status = "completed"
                         job.finished_at = _utcnow()
+                    job.claimed_at = None
+                    job.claim_token = None
                     s.commit()
             _active_pipeline_ids.discard(job_id)
             _pipeline_signals.pop(job_id, None)
@@ -447,11 +544,13 @@ def _execute_pipeline_job(job_id: int) -> None:
         with _lock:
             with Session() as s:
                 job = s.get(PipelineJob, job_id)
-                if job:
+                if job and job.claim_token == claim_token:
                     job.status = "failed"
                     job.error = str(e)[:500]
                     job.current_lead = ""
                     job.finished_at = _utcnow()
+                    job.claimed_at = None
+                    job.claim_token = None
                     s.commit()
             _active_pipeline_ids.discard(job_id)
             _pipeline_signals.pop(job_id, None)

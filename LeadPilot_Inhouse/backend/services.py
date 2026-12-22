@@ -1,13 +1,17 @@
 import json
+import ipaddress
 import os
 import random
 import re
+import socket
 import threading
 import time
 from typing import Callable
 from urllib.parse import urljoin, urlparse
 import requests
+import urllib3
 from bs4 import BeautifulSoup
+from requests.structures import CaseInsensitiveDict
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 PHONE_RE = re.compile(r"(?:\+?\d[\d ()-]{7,}\d)")
@@ -16,6 +20,8 @@ IGNORED_EMAIL_RE = re.compile(r"(sentry|wixpress|example\.com|yourdomain|email\.
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; LeadPilot/1.0)"}
 SERPER_MAPS_URL = "https://google.serper.dev/maps"
 DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b"
+_MAX_WEBSITE_REDIRECTS = 5
+_MAX_WEBSITE_RESPONSE_BYTES = 2 * 1024 * 1024
 
 _ai_throttle_lock = threading.Lock()
 _next_ai_time = 0.0
@@ -30,7 +36,7 @@ def _normalize_url(url: str) -> str:
     url = (url or "").strip()
     if not url:
         return ""
-    if not url.startswith(("http://", "https://")):
+    if not re.match(r"^https?://", url, re.IGNORECASE):
         if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", url) and not re.match(r"^[a-zA-Z0-9.-]+:\d+(/|$)", url):
             return ""
         url = "https://" + url
@@ -38,6 +44,162 @@ def _normalize_url(url: str) -> str:
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return ""
     return url
+
+
+def _website_timeout() -> urllib3.Timeout:
+    return urllib3.Timeout(connect=3.0, read=8.0)
+
+
+def _is_public_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    return (
+        address.is_global
+        and not address.is_private
+        and not address.is_loopback
+        and not address.is_link_local
+        and not address.is_multicast
+        and not address.is_reserved
+        and not address.is_unspecified
+    )
+
+
+def _resolve_public_addresses(host: str, port: int) -> list[str]:
+    try:
+        ascii_host = host.encode("idna").decode("ascii").lower().rstrip(".")
+    except UnicodeError as exc:
+        raise ValueError("Website hostname is invalid.") from exc
+
+    if (
+        not ascii_host
+        or ascii_host == "localhost"
+        or ascii_host.endswith((".localhost", ".local", ".internal", ".test", ".invalid"))
+    ):
+        raise ValueError("Website hostname is not publicly routable.")
+
+    try:
+        literal = ipaddress.ip_address(ascii_host)
+    except ValueError:
+        try:
+            results = socket.getaddrinfo(ascii_host, port, type=socket.SOCK_STREAM)
+        except socket.gaierror as exc:
+            raise ValueError("Website DNS lookup failed.") from exc
+        addresses = {result[4][0].split("%", 1)[0] for result in results}
+    else:
+        addresses = {str(literal)}
+
+    if not addresses:
+        raise ValueError("Website hostname did not resolve to an IP address.")
+
+    for value in addresses:
+        try:
+            address = ipaddress.ip_address(value)
+        except ValueError as exc:
+            raise ValueError("Website resolved to an invalid IP address.") from exc
+        if not _is_public_ip(address):
+            raise ValueError("Website resolves to a non-public IP address.")
+    return sorted(addresses)
+
+
+def _safe_get(url: str) -> requests.Response:
+    """Fetch a public website while validating and pinning every redirect destination."""
+    current_url = url
+
+    for redirect_count in range(_MAX_WEBSITE_REDIRECTS + 1):
+        parsed = urlparse(current_url)
+        scheme = parsed.scheme.lower()
+        if (
+            scheme not in ("http", "https")
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            raise ValueError("Website URL must use HTTP or HTTPS without embedded credentials.")
+
+        try:
+            port = parsed.port or (443 if scheme == "https" else 80)
+        except ValueError as exc:
+            raise ValueError("Website URL contains an invalid port.") from exc
+        if not 1 <= port <= 65535:
+            raise ValueError("Website URL contains an invalid port.")
+
+        host = parsed.hostname.encode("idna").decode("ascii").lower().rstrip(".")
+        addresses = _resolve_public_addresses(host, port)
+        target = parsed.path or "/"
+        if parsed.query:
+            target += "?" + parsed.query
+        authority_host = f"[{host}]" if ":" in host else host
+        host_header = authority_host
+        if port != (443 if scheme == "https" else 80):
+            host_header += f":{port}"
+
+        raw_response = None
+        pool = None
+        last_error = None
+        for address in addresses:
+            pool_type = urllib3.HTTPSConnectionPool if scheme == "https" else urllib3.HTTPConnectionPool
+            pool_options = {
+                "timeout": _website_timeout(),
+                "retries": False,
+            }
+            if scheme == "https":
+                pool_options.update(
+                    server_hostname=host,
+                    assert_hostname=host,
+                    cert_reqs="CERT_REQUIRED",
+                )
+            pool = pool_type(address, port, **pool_options)
+            try:
+                raw_response = pool.request(
+                    "GET",
+                    target,
+                    headers={**HEADERS, "Host": host_header},
+                    timeout=_website_timeout(),
+                    retries=False,
+                    redirect=False,
+                    preload_content=False,
+                )
+                break
+            except (urllib3.exceptions.HTTPError, OSError) as exc:
+                pool.close()
+                pool = None
+                last_error = exc
+
+        if raw_response is None:
+            if last_error is not None:
+                raise last_error
+            raise requests.RequestException("Could not connect to the public website.")
+
+        try:
+            location = raw_response.headers.get("Location")
+            if raw_response.status in (301, 302, 303, 307, 308) and location:
+                if redirect_count == _MAX_WEBSITE_REDIRECTS:
+                    raise requests.TooManyRedirects("Website exceeded the redirect limit.")
+                current_url = urljoin(current_url, location)
+                continue
+
+            content_length = raw_response.headers.get("Content-Length")
+            if content_length and int(content_length) > _MAX_WEBSITE_RESPONSE_BYTES:
+                raise requests.RequestException("Website response exceeds the size limit.")
+            content = raw_response.read(_MAX_WEBSITE_RESPONSE_BYTES + 1, decode_content=True)
+            if len(content) > _MAX_WEBSITE_RESPONSE_BYTES:
+                raise requests.RequestException("Website response exceeds the size limit.")
+
+            response = requests.Response()
+            response.status_code = raw_response.status
+            response.headers = CaseInsensitiveDict(raw_response.headers)
+            response.url = current_url
+            response.reason = raw_response.reason
+            response.encoding = requests.utils.get_encoding_from_headers(response.headers)
+            response._content = content
+            response._content_consumed = True
+            return response
+        finally:
+            raw_response.close()
+            if pool is not None:
+                pool.close()
+
+    raise requests.TooManyRedirects("Website exceeded the redirect limit.")
 
 
 def _valid_email(addr: str) -> bool:
@@ -400,7 +562,7 @@ def enrich_site(url: str, business_name: str = "") -> dict:
     if not target:
         return {"email": "", "phone": "", "error": "Invalid or missing website URL."}
     try:
-        r = requests.get(target, timeout=12, headers=HEADERS, allow_redirects=True)
+        r = _safe_get(target)
         r.raise_for_status()
         soup = BeautifulSoup(r.text, "html.parser")
         emails, phones = _extract_contacts_from_soup(r.text, soup)
@@ -420,7 +582,7 @@ def enrich_site(url: str, business_name: str = "") -> dict:
                         break
             if contact_url:
                 try:
-                    rc = requests.get(contact_url, timeout=10, headers=HEADERS, allow_redirects=True)
+                    rc = _safe_get(contact_url)
                     if rc.status_code == 200:
                         sc = BeautifulSoup(rc.text, "html.parser")
                         e2, p2 = _extract_contacts_from_soup(rc.text, sc)
@@ -492,7 +654,7 @@ def audit_site(url: str, business_name: str = "", category: str = "") -> dict:
             "model_used": "",
         }
     try:
-        r = requests.get(target, timeout=15, headers=HEADERS, allow_redirects=True)
+        r = _safe_get(target)
         r.raise_for_status()
         s = BeautifulSoup(r.text, "html.parser")
 
