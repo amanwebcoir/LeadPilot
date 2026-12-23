@@ -9,10 +9,10 @@ _test_data = tempfile.TemporaryDirectory(prefix="leadpilot-tests-")
 _database_file = Path(_test_data.name) / "test.sqlite"
 
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+os.environ.pop("LEADPILOT_SESSION_SECRET", None)
+os.environ.pop("LEADPILOT_TESTING_AUTH_BYPASS", None)
 os.environ["DATABASE_URL"] = f"sqlite:///{_database_file.as_posix()}"
 os.environ["LEADPILOT_ENCRYPTION_KEY"] = Fernet.generate_key().decode("ascii")
-os.environ["LEADPILOT_SESSION_SECRET"] = "test-session-secret-" + ("x" * 40)
-os.environ["LEADPILOT_SESSION_COOKIE_SECURE"] = "true"
 
 
 def pytest_configure():

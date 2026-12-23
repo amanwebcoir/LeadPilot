@@ -28,6 +28,7 @@ from backend.email_models import (
     EmailQueue,
     EmailLog,
     EmailSuppression,
+    SMTPQuotaPause,
 )
 from backend.email_service import send_smtp_email, _utcnow
 from backend.email_manager import (
@@ -72,6 +73,7 @@ def test_session():
     for model in [
         EmailQueue,
         EmailLog,
+        SMTPQuotaPause,
         EmailSuppression,
         EmailCampaign,
         SMTPRotationState,
@@ -451,6 +453,51 @@ class TestRoundRobin:
         success, _ = reset_sender_cooldown(s.id)
         assert success is True
 
+    def test_round_robin_skips_sender_at_application_limit(self, test_session):
+        first, _ = create_sender(
+            smtp_host="smtp-limit-1.example.com",
+            smtp_port=587,
+            encryption_type="starttls",
+            username="limit1@example.com",
+            password="dummy",
+            sender_name="Limit sender 1",
+            sender_email="limit1@example.com",
+            priority=1,
+        )
+        second, _ = create_sender(
+            smtp_host="smtp-limit-2.example.com",
+            smtp_port=587,
+            encryption_type="starttls",
+            username="limit2@example.com",
+            password="dummy",
+            sender_name="Limit sender 2",
+            sender_email="limit2@example.com",
+            priority=2,
+        )
+        with Session() as session:
+            sender = session.get(EmailSender, first.id)
+            sender.production_active = True
+            sender.health_status = "healthy"
+            sender.hourly_limit = 1
+            next_sender = session.get(EmailSender, second.id)
+            next_sender.production_active = True
+            next_sender.health_status = "healthy"
+            session.add(
+                EmailLog(
+                    sender_id=first.id,
+                    recipient="recipient@example.com",
+                    status="sent",
+                    created_at=_utcnow(),
+                )
+            )
+            session.commit()
+
+        selected, error = get_next_eligible_sender()
+
+        assert error == ""
+        assert selected is not None
+        assert selected.id == second.id
+
 
 @pytest.fixture
 def environment_smtp(monkeypatch):
@@ -721,6 +768,56 @@ def test_smtp_send_authentication_errors_are_redacted():
     assert "dummy-password" not in error
 
 
+def test_smtp_send_detects_daily_quota_and_cleans_up():
+    smtp = Mock()
+    smtp.sendmail.side_effect = smtplib.SMTPDataError(
+        550, b"5.4.5 Daily user sending limit exceeded"
+    )
+
+    with patch("backend.email_service.smtplib.SMTP", return_value=smtp):
+        success, error = send_smtp_email(
+            "smtp.example.com",
+            587,
+            "starttls",
+            "test@example.com",
+            "dummy-password",
+            "test@example.com",
+            "Test",
+            "recipient@example.com",
+            "Test",
+            "This message is not sent.",
+        )
+
+    assert success is False
+    assert "quota exceeded" in error
+    assert "dummy-password" not in error
+    smtp.quit.assert_called_once()
+
+
+def test_smtp_cleanup_failure_after_acceptance_does_not_report_send_failure():
+    smtp = Mock()
+    smtp.sendmail.return_value = {}
+    smtp.quit.side_effect = smtplib.SMTPServerDisconnected("connection closed")
+
+    with patch("backend.email_service.smtplib.SMTP", return_value=smtp):
+        success, response = send_smtp_email(
+            "smtp.example.com",
+            587,
+            "starttls",
+            "test@example.com",
+            "dummy-password",
+            "test@example.com",
+            "Test",
+            "recipient@example.com",
+            "Test",
+            "This message is not sent.",
+        )
+
+    assert success is True
+    assert response == "SMTP accepted"
+    smtp.close.assert_called_once()
+
+
 class TestCampaignManager:
     """Test campaign lifecycle."""
 
@@ -829,15 +926,19 @@ class TestEmailQueue:
         test_session.add(camp)
         test_session.commit()
 
-        lead = Lead(
-            campaign=Campaign(name="Queue status source campaign"),
-            business_name="Test",
-            email="test@example.com",
-        )
-        test_session.add(lead)
+        source_campaign = Campaign(name="Queue status source campaign")
+        test_session.add(source_campaign)
         test_session.commit()
 
         for i in range(3):
+            lead = Lead(
+                campaign_id=source_campaign.id,
+                business_name=f"Queue status lead {i}",
+                email=f"test{i}@example.com",
+                address=f"{i} Main Street",
+            )
+            test_session.add(lead)
+            test_session.flush()
             q = EmailQueue(
                 campaign_id=camp.id,
                 lead_id=lead.id,

@@ -17,12 +17,10 @@ A modular, single-company LeadPilot workspace focused on concurrent Google Maps 
 python -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-# Create .env locally and set the API keys, existing persistent encryption key,
-# and LEADPILOT_SESSION_SECRET described below.
-python -m backend.auth_cli create-user
-uvicorn app:app --reload
+# Create .env locally and set the API keys and existing persistent encryption key.
+uvicorn app:app --reload --host 127.0.0.1
 ```
-Open http://127.0.0.1:8000
+Open http://127.0.0.1:8000. LeadPilot is unauthenticated; keep Uvicorn bound to loopback for local-only use.
 
 > Note: After editing `.env`, restart the `uvicorn` process so the new values take effect.
 > Set `LEADPILOT_ENCRYPTION_KEY` before adding SMTP accounts; it protects stored SMTP passwords and must remain stable across restarts.
@@ -30,7 +28,7 @@ Open http://127.0.0.1:8000
 ## Environment
 The supported LLM providers can be configured from `.env` instead of the Settings manager: `GROQ_API_KEY` / `GROQ_MODEL`, `OPENROUTER_API_KEY` / `OPENROUTER_MODEL`, `GEMINI_API_KEY` / `GEMINI_MODEL`, and `HUGGINGFACE_API_KEY` / `HUGGINGFACE_MODEL`. Use `*_API_KEYS` and `*_MODELS` for comma-separated multiple keys or models. When at least one complete environment provider/model pair is configured, environment configuration is authoritative and Settings/database AI keys and models are not used. If no complete environment pair is present, the existing Settings/database provider manager remains active. Requests are recorded in the recent AI request log and usage summary without storing API key values or prompts. Restart LeadPilot after changing `.env`.
 
-Other environment settings include `SERPER_API_KEY`, `LEADPILOT_ENCRYPTION_KEY`, `LEADPILOT_SESSION_SECRET`, `LEADPILOT_SESSION_COOKIE_SECURE`, `LEADPILOT_TESTING_AUTH_BYPASS`, `DATABASE_URL`, and `COMPANY_NAME`.
+Other environment settings include `SERPER_API_KEY`, `LEADPILOT_ENCRYPTION_KEY`, `DATABASE_URL`, and `COMPANY_NAME`.
 
 Example (replace placeholders locally; never commit the real keys):
 
@@ -47,22 +45,7 @@ HUGGINGFACE_MODELS=organization/model-one,organization/model-two
 
 Hugging Face also accepts `HF_TOKEN` as an alias for `HUGGINGFACE_API_KEY`.
 
-Authentication requires a private `LEADPILOT_SESSION_SECRET` (at least 32 characters). Generate and save it locally:
-
-```powershell
-python -c "import secrets; print(secrets.token_urlsafe(48))"
-```
-
-Keep `LEADPILOT_SESSION_COOKIE_SECURE=true` (the default) for HTTPS. For loopback-only HTTP development, set it to `false`; never use that setting on a network-facing deployment. Create the first login account interactively with `python -m backend.auth_cli create-user`. If hidden terminal input is unavailable, use `python -m backend.auth_cli create-user --generate`; it creates a unique username and strong password and displays that password once. No default account or password is created.
-
-All pages and APIs require login except `/login` and static assets. Browser mutations require a CSRF token. For isolated local testing only, set the bypass in PowerShell before starting LeadPilot:
-
-```powershell
-$env:LEADPILOT_TESTING_AUTH_BYPASS = "true"
-python -m uvicorn app:app --reload
-```
-
-The bypass applies only to direct loopback connections without proxy-forwarding headers; other requests still require authentication and CSRF. If no session secret is configured, this mode uses a random per-process secret. Do not enable this on a shared or production deployment. Set the value to `"false"` or remove it from the process environment to restore normal authentication. If you have existing SMTP passwords or AI keys stored in the database, keep the current `LEADPILOT_ENCRYPTION_KEY` unchanged.
+There is no login or password protection. Run locally on `127.0.0.1` and do not expose this development application to a network. Keep the existing `LEADPILOT_ENCRYPTION_KEY` unchanged if SMTP passwords or AI keys are already stored in the database.
 
 For an optional local SMTP fallback, add the following to `.env` and set `SMTP_ENV_ENABLED=true` only when you want to use it:
 
@@ -77,10 +60,10 @@ SMTP_ENV_SENDER_EMAIL=your-address@gmail.com
 SMTP_ENV_SENDER_NAME=LeadPilot Local Test
 ```
 
-Restart LeadPilot after changing `.env`. The environment sender is used only when no healthy database sender is eligible; database sender records and their round-robin are unchanged. Its SMTP connection is tested before it is treated as healthy. The environment password is not written to the database, and this option does not enqueue a test email. The existing background worker can process already-pending messages, so ensure only intended recipients are queued while the fallback is enabled. Keep `.env` private and do not change `LEADPILOT_ENCRYPTION_KEY`.
+Restart LeadPilot after changing `.env`. The environment sender is used only when no healthy database sender is eligible; database sender records and their round-robin are unchanged. Its SMTP connection is tested before it is treated as healthy. The environment password is not written to the database, and this option does not enqueue a test email. The existing background worker can process already-pending messages, so ensure only intended recipients are queued while the fallback is enabled. A provider quota response pauses all SMTP delivery (including fallback) until manually resumed in Settings after the provider's reset. Keep `.env` private and do not change `LEADPILOT_ENCRYPTION_KEY`.
 
 ## Send email
-1. Sign in, then configure your SMTP credentials in **Settings**.
+1. Open **Settings** and configure your SMTP credentials.
 2. In **Settings**, add an SMTP account and use **Activate** after its connection test succeeds.
 3. Ensure campaign leads have email addresses and website intelligence.
 4. In **Outreach Studio**, choose a campaign, select **Generate All Emails**, then **Send All**.
@@ -88,7 +71,11 @@ Restart LeadPilot after changing `.env`. The environment sender is used only whe
 
 SMTP accounts are inactive until explicitly activated. Use an app password where your mail provider requires one. This is an in-house, single-tenant application; send only to appropriate recipients and follow your provider's sending policies.
 
-Email queue items are atomically claimed by a worker; abandoned processing claims become eligible for recovery after 15 minutes. SMTP cannot guarantee exactly-once delivery if the provider accepts a message but the connection fails before LeadPilot receives confirmation. In that ambiguous case, retry/recovery may cause a duplicate, so review delivery logs and reconcile with the SMTP provider.
+Email queue items are atomically claimed by a worker and campaign status is checked before work starts. A worker crash after SMTP sending begins marks the item `outcome_unknown` rather than resending automatically. Check the recipient and provider records before resolving it; explicitly authorizing a retry can cause duplicate delivery. SMTP acceptance does not prove inbox delivery, and SMTP cannot guarantee exactly-once delivery after an ambiguous network failure.
+
+Gmail's `550 5.4.5` daily quota response creates a persistent global SMTP pause. No alternate sender is automatically selected to bypass provider limits. After the provider's quota window has reset, open **Settings → Provider quota pauses** and select **Resume after quota reset**. This returns quota-deferred messages to their prior pending/retry state.
+
+The Send All action processes at most 20 queue items per request and reports any remaining work. Repeat it to continue. Scrape target inputs have no application hard cap; actual results still depend on Google Maps/Serper availability and provider restrictions.
 
 Interrupted Google Maps scrapes preserve already saved leads and page progress, deduplicate results on replay, and resume queued work at application startup. Interrupted AI pipeline jobs retain completed-lead checkpoints and remain paused until an operator resumes them.
 

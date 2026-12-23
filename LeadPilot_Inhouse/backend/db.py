@@ -13,6 +13,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     DateTime,
+    Index,
     func,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker, relationship
@@ -104,6 +105,24 @@ class Lead(Base):
     email_body: Mapped[str] = mapped_column(Text, default="")
 
     campaign = relationship("Campaign", back_populates="leads")
+
+    __table_args__ = (
+        Index(
+            "uq_leads_campaign_place_id",
+            "campaign_id",
+            "place_id",
+            unique=True,
+            sqlite_where=text("trim(place_id) <> ''"),
+        ),
+        Index(
+            "uq_leads_campaign_name_address",
+            "campaign_id",
+            func.lower(func.trim(business_name)),
+            func.lower(func.trim(address)),
+            unique=True,
+            sqlite_where=text("trim(business_name) <> ''"),
+        ),
+    )
 
 
 class ScrapeJob(Base):
@@ -216,6 +235,45 @@ def _run_schema_migrations() -> None:
             ("pipeline_jobs", "claimed_at", "ALTER TABLE pipeline_jobs ADD COLUMN claimed_at TIMESTAMP"),
             ("pipeline_jobs", "claim_token", "ALTER TABLE pipeline_jobs ADD COLUMN claim_token VARCHAR(64)"),
         ],
+        2: [
+            (
+                "email_queue",
+                "claimed_from_status",
+                "ALTER TABLE email_queue ADD COLUMN claimed_from_status VARCHAR(30)",
+            ),
+            (
+                "email_queue",
+                "send_started_at",
+                "ALTER TABLE email_queue ADD COLUMN send_started_at TIMESTAMP",
+            ),
+            (
+                "email_queue",
+                "quota_deferred_from_status",
+                "ALTER TABLE email_queue ADD COLUMN quota_deferred_from_status VARCHAR(30)",
+            ),
+            (
+                "email_logs",
+                "queue_id",
+                "ALTER TABLE email_logs ADD COLUMN queue_id INTEGER "
+                "REFERENCES email_queue(id) ON DELETE SET NULL",
+            ),
+        ],
+        3: [],
+        4: [
+            (
+                "email_queue",
+                "approval_status",
+                "ALTER TABLE email_queue ADD COLUMN approval_status VARCHAR(30) DEFAULT 'approved'",
+            ),
+        ],
+        5: [
+            ('email_senders', 'imap_host', "ALTER TABLE email_senders ADD COLUMN imap_host VARCHAR(255) DEFAULT ''"),
+            ('email_senders', 'imap_port', 'ALTER TABLE email_senders ADD COLUMN imap_port INTEGER DEFAULT 993'),
+            ('email_senders', 'imap_username', "ALTER TABLE email_senders ADD COLUMN imap_username VARCHAR(255) DEFAULT ''"),
+            ('email_senders', 'imap_encrypted_password', "ALTER TABLE email_senders ADD COLUMN imap_encrypted_password TEXT DEFAULT ''"),
+            ('email_senders', 'imap_enabled', 'ALTER TABLE email_senders ADD COLUMN imap_enabled BOOLEAN DEFAULT 0'),
+            ('email_senders', 'last_imap_sync_at', 'ALTER TABLE email_senders ADD COLUMN last_imap_sync_at TIMESTAMP'),
+        ],
     }
 
     with engine.begin() as conn:
@@ -247,6 +305,85 @@ def _run_schema_migrations() -> None:
                     conn.execute(text(ddl))
                     existing_columns[table].add(column)
 
+            if version == 2:
+                queue_duplicates = conn.execute(
+                    text(
+                        "SELECT COUNT(*) FROM ("
+                        "SELECT campaign_id, lead_id FROM email_queue "
+                        "GROUP BY campaign_id, lead_id HAVING COUNT(*) > 1)"
+                    )
+                ).scalar_one()
+                place_duplicates = conn.execute(
+                    text(
+                        "SELECT COUNT(*) FROM ("
+                        "SELECT campaign_id, place_id FROM leads "
+                        "WHERE trim(place_id) <> '' "
+                        "GROUP BY campaign_id, place_id HAVING COUNT(*) > 1)"
+                    )
+                ).scalar_one()
+                name_address_duplicates = conn.execute(
+                    text(
+                        "SELECT COUNT(*) FROM ("
+                        "SELECT campaign_id, lower(trim(business_name)), lower(trim(address)) "
+                        "FROM leads WHERE trim(business_name) <> '' "
+                        "GROUP BY campaign_id, lower(trim(business_name)), lower(trim(address)) "
+                        "HAVING COUNT(*) > 1)"
+                    )
+                ).scalar_one()
+                if queue_duplicates or place_duplicates or name_address_duplicates:
+                    raise RuntimeError(
+                        "Cannot enable duplicate-prevention indexes: existing duplicate "
+                        "queue or lead records need manual review. No records were removed."
+                    )
+
+                conn.execute(
+                    text(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_email_queue_campaign_lead "
+                        "ON email_queue (campaign_id, lead_id)"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_leads_campaign_place_id "
+                        "ON leads (campaign_id, place_id) WHERE trim(place_id) <> ''"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_leads_campaign_name_address "
+                        "ON leads (campaign_id, lower(trim(business_name)), lower(trim(address))) "
+                        "WHERE trim(business_name) <> ''"
+                    )
+                )
+
+            if version == 3:
+                conn.execute(
+                    text(
+                        "CREATE TABLE IF NOT EXISTS smtp_quota_pauses ("
+                        "id INTEGER PRIMARY KEY, "
+                        "sender_key VARCHAR(80) NOT NULL UNIQUE, "
+                        "sender_kind VARCHAR(20) NOT NULL, "
+                        "sender_id INTEGER, "
+                        "sender_label VARCHAR(255) NOT NULL DEFAULT '', "
+                        "reason VARCHAR(255) NOT NULL DEFAULT 'Daily sending quota exceeded', "
+                        "is_paused BOOLEAN NOT NULL DEFAULT 1, "
+                        "paused_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+                        "resumed_at TIMESTAMP)"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_smtp_quota_pauses_active "
+                        "ON smtp_quota_pauses (is_paused)"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_email_logs_queue "
+                        "ON email_logs (queue_id)"
+                    )
+                )
+
             if "email_campaigns" in existing_tables:
                 conn.execute(
                     text(
@@ -266,6 +403,7 @@ def initialize_database() -> None:
     """Register all application models, create missing tables, and migrate additively."""
     from backend import ai_models as _ai_models_module  # noqa: F401
     from backend import email_models as _email_models_module  # noqa: F401
+    from backend import automation_models as _automation_models_module  # noqa: F401
 
     Base.metadata.create_all(engine)
     _run_schema_migrations()

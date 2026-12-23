@@ -25,6 +25,14 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+def is_daily_quota_error(value: object) -> bool:
+    """Recognize Gmail's daily-limit response without retaining provider text."""
+    detail = str(value).lower()
+    return "5.4.5" in detail and (
+        "daily" in detail or "sending limit" in detail or "quota" in detail
+    )
+
+
 class SMTPConnectionError(Exception):
     """SMTP connection or authentication error."""
 
@@ -44,6 +52,7 @@ def test_smtp_connection(
     Returns:
         (success, error_message)
     """
+    server = None
     try:
         if encryption_type == "ssl":
             server = smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=10)
@@ -55,17 +64,28 @@ def test_smtp_connection(
 
         # Authenticate
         server.login(username, password)
-        server.quit()
-
         return True, ""
     except smtplib.SMTPAuthenticationError:
         return False, "Authentication failed. Check the configured SMTP credentials."
+    except smtplib.SMTPResponseException as e:
+        if is_daily_quota_error(e):
+            return False, "SMTP daily sending quota exceeded."
+        return False, "SMTP server rejected the connection or authentication."
     except smtplib.SMTPException as e:
-        return False, f"SMTP error: {str(e)[:100]}"
+        return False, f"SMTP error: {type(e).__name__}"
     except socket.timeout:
         return False, "Connection timeout"
     except Exception as e:
-        return False, f"Connection failed: {str(e)[:100]}"
+        return False, f"Connection failed: {type(e).__name__}"
+    finally:
+        if server is not None:
+            try:
+                server.quit()
+            except Exception:
+                try:
+                    server.close()
+                except Exception:
+                    logger.debug("SMTP test connection cleanup failed.")
 
 
 def send_smtp_email(
@@ -86,6 +106,8 @@ def send_smtp_email(
     Returns:
         (success, smtp_response_or_error)
     """
+    server = None
+    send_started = False
     try:
         if encryption_type == "ssl":
             server = smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=30)
@@ -107,15 +129,39 @@ def send_smtp_email(
         msg.attach(MIMEText(body, "plain"))
 
         # Send
+        send_started = True
         result = server.sendmail(sender_email, [recipient], msg.as_string())
-        server.quit()
-
+        if result:
+            return False, "SMTP recipient rejected the message."
         return True, "SMTP accepted"
     except smtplib.SMTPAuthenticationError:
         return False, "SMTP authentication failed; check the configured username and password."
+    except smtplib.SMTPRecipientsRefused:
+        return False, "SMTP recipient rejected the message."
+    except smtplib.SMTPResponseException as e:
+        if is_daily_quota_error(e):
+            return False, "SMTP daily sending quota exceeded (550 5.4.5)."
+        if getattr(e, "smtp_code", 0) >= 500:
+            return False, f"SMTP permanent rejection ({getattr(e, 'smtp_code', '5xx')})."
+        return False, f"Temporary SMTP rejection ({getattr(e, 'smtp_code', '4xx')})."
     except smtplib.SMTPException as e:
-        error_msg = f"SMTP error: {str(e)[:200]}"
-        return False, error_msg
+        if send_started:
+            return False, "SMTP outcome unknown after send began; automatic retry is unsafe."
+        return False, f"SMTP connection error: {type(e).__name__}"
+    except socket.timeout:
+        if send_started:
+            return False, "SMTP outcome unknown after send began; automatic retry is unsafe."
+        return False, "SMTP connection timeout."
     except Exception as e:
-        error_msg = f"Send failed: {str(e)[:200]}"
-        return False, error_msg
+        if send_started:
+            return False, "SMTP outcome unknown after send began; automatic retry is unsafe."
+        return False, f"SMTP connection failed: {type(e).__name__}"
+    finally:
+        if server is not None:
+            try:
+                server.quit()
+            except Exception:
+                try:
+                    server.close()
+                except Exception:
+                    logger.debug("SMTP connection cleanup failed.")

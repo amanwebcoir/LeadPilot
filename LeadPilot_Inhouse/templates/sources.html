@@ -3,9 +3,33 @@
 {% if not serper_ok %}
 <div class="alert">SERPER_API_KEY is missing in <code>.env</code>. Add your key and restart the server to scrape Google Maps.</div>
 {% endif %}
-{% if not campaigns %}
-<div class="alert">Create one or more campaigns in <a href="/campaigns">Campaigns</a> before launching Google Maps scrapers.</div>
-{% endif %}
+
+<section class="panel">
+  <div class="panelhead">
+    <div>
+      <h3>Create campaign</h3>
+      <p>Create a campaign here with its category and location, then select it below to save discovered leads directly to that campaign.</p>
+    </div>
+  </div>
+  <form method="post" action="/campaigns">
+    <input type="hidden" name="redirect_to" value="/sources">
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:12px">
+      <div>
+        <label>Campaign name</label>
+        <input name="name" required placeholder="e.g. Dentists · Noida">
+      </div>
+      <div>
+        <label>Industry / category</label>
+        <input name="category" required placeholder="Dental Clinic">
+      </div>
+      <div>
+        <label>Target location</label>
+        <input name="location" required placeholder="Noida, India">
+      </div>
+    </div>
+    <button type="submit">Create campaign</button>
+  </form>
+</section>
 
 <section class="panel">
   <div class="panelhead">
@@ -20,12 +44,9 @@
     <input type="hidden" name="redirect_to" value="/sources">
     <div class="batchbar">
       <label class="inlinecheck"><input type="checkbox" id="pick-all"> Select all</label>
-      <select name="target_count" title="Leads per campaign">
-        <option value="20">20 leads per campaign</option>
-        <option value="40">40 leads per campaign</option>
-        <option value="60">60 leads per campaign</option>
-        <option value="100">100 leads per campaign</option>
-      </select>
+      <label>Leads per campaign
+        <input type="number" name="target_count" value="20" min="1" required>
+      </label>
       <button type="submit" {% if not serper_ok %}disabled{% endif %}>Launch Google Maps scrapers</button>
     </div>
     <div class="tablewrap">

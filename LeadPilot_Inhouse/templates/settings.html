@@ -90,6 +90,29 @@
   <div id="smtp-senders-list">
     <div class="empty">Loading SMTP accounts…</div>
   </div>
+  <div style="margin-top:20px">
+    <h4>Provider quota pauses</h4>
+    <p class="muted">A daily quota response pauses all SMTP delivery to prevent account rotation from bypassing provider limits. Resume only after the provider quota has reset.</p>
+    <div id="smtp-quota-pauses">
+      {% if smtp_quota_pauses %}
+      <div class="tablewrap">
+        <table>
+          <tr><th>SENDER</th><th>TYPE</th><th>PAUSED</th><th>ACTION</th></tr>
+          {% for pause in smtp_quota_pauses %}
+          <tr>
+            <td>{{ pause.sender_label }}</td>
+            <td>{{ pause.sender_kind }}</td>
+            <td>{{ pause.paused_at or '—' }}</td>
+            <td><button class="smallbtn secondary" onclick="resumeQuotaPause({{ pause.id }}, this)">Resume after quota reset</button></td>
+          </tr>
+          {% endfor %}
+        </table>
+      </div>
+      {% else %}
+      <div class="empty">No active provider quota pauses.</div>
+      {% endif %}
+    </div>
+  </div>
 </section>
 
 {# ── System Configuration ─────────────────────────────────────────── #}
@@ -785,6 +808,21 @@ async function deleteSender(senderId, btn) {
     }
   } catch (e) {
     showToast(`Request failed: ${e}`, false);
+    btn.disabled = false;
+  }
+}
+
+async function resumeQuotaPause(pauseId, btn) {
+  if (!confirm('Confirm that the SMTP provider quota has reset before resuming delivery?')) return;
+  btn.disabled = true;
+  try {
+    const res = await fetch(`/api/email/quota-pauses/${pauseId}/resume`, { method: 'POST' });
+    const result = await res.json();
+    if (!res.ok || !result.ok) throw new Error(result.error || 'Could not resume SMTP delivery.');
+    showToast(result.message, true);
+    window.location.reload();
+  } catch (e) {
+    showToast(`Request failed: ${e.message || e}`, false);
     btn.disabled = false;
   }
 }

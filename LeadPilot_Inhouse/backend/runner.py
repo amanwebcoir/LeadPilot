@@ -4,7 +4,8 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 
 from backend.db import Campaign, IntelligenceReport, Lead, PipelineJob, ScrapeJob, Session
 from backend.services import audit_site, enrich_site, generate_outreach_email, scrape_google_maps
@@ -185,7 +186,7 @@ def _execute_scrape_job(job_id: int) -> None:
                 added_now = 0
                 skipped_now = 0
                 for item in batch:
-                    pid = item.get("place_id") or ""
+                    pid = (item.get("place_id") or "").strip()
                     na_key = (item["business_name"].strip().lower(), item["address"].strip().lower())
                     progress_key = (
                         f"pid:{pid}"
@@ -196,23 +197,53 @@ def _execute_scrape_job(job_id: int) -> None:
                         continue
                     processed_keys.add(progress_key)
                     found_total += 1
+                    from backend.services_tracking.lead_quality import validate_lead_contact
+
+                    contact_check = validate_lead_contact(item.get("email"), item.get("phone"))
+                    if not contact_check["valid"]:
+                        skipped_now += 1
+                        continue
+                    item["phone"] = contact_check["phone"]
                     if (pid and pid in existing_pids) or na_key in existing_na:
                         skipped_now += 1
                         continue
-                    s.add(
-                        Lead(
-                            campaign_id=campaign_id,
-                            business_name=item["business_name"],
-                            category=item["category"],
-                            phone=item["phone"],
-                            website=item["website"],
-                            address=item["address"],
-                            rating=item["rating"],
-                            reviews=item["reviews"],
-                            place_id=pid,
-                            source="google_maps",
+                    try:
+                        with s.begin_nested():
+                            s.add(
+                                Lead(
+                                    campaign_id=campaign_id,
+                                    business_name=item["business_name"],
+                                    category=item["category"],
+                                    phone=item["phone"],
+                                    website=item["website"],
+                                    address=item["address"],
+                                    rating=item["rating"],
+                                    reviews=item["reviews"],
+                                    place_id=pid,
+                                    source="google_maps",
+                                )
+                            )
+                            s.flush()
+                    except IntegrityError:
+                        duplicate = s.scalar(
+                            select(Lead.id).where(
+                                Lead.campaign_id == campaign_id,
+                                or_(
+                                    and_(bool(pid), Lead.place_id == pid),
+                                    and_(
+                                        func.lower(func.trim(Lead.business_name)) == na_key[0],
+                                        func.lower(func.trim(Lead.address)) == na_key[1],
+                                    ),
+                                ),
+                            ).limit(1)
                         )
-                    )
+                        if duplicate is None:
+                            raise
+                        skipped_now += 1
+                        if pid:
+                            existing_pids.add(pid)
+                        existing_na.add(na_key)
+                        continue
                     if pid:
                         existing_pids.add(pid)
                     existing_na.add(na_key)
@@ -280,7 +311,10 @@ def launch_scrape_jobs(specs: list[tuple[int, str, int]]) -> tuple[list[int], li
                 if not q:
                     skipped.append(f'"{camp.name}" has no search query.')
                     continue
-                target = min(max(int(target_count), 1), 100)
+                target = int(target_count)
+                if target < 1:
+                    skipped.append(f'"{camp.name}" target must be a positive integer.')
+                    continue
                 job = ScrapeJob(
                     campaign_id=campaign_id,
                     query=q,

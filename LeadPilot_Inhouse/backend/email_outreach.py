@@ -12,11 +12,12 @@ from datetime import datetime, timezone
 from typing import Tuple, List, Dict, Optional
 
 from sqlalchemy import func, and_, or_
+from sqlalchemy.exc import IntegrityError
 
 from backend.db import Session, Lead, Campaign
 from backend.email_models import EmailCampaign, EmailQueue, EmailLog
 from backend.email_sender import get_next_eligible_sender, send_email_via_sender, mark_sender_cooldown
-from backend.email_queue import process_email
+from backend.email_queue import process_email, get_pending_campaign_emails
 
 
 def _utcnow() -> datetime:
@@ -207,19 +208,25 @@ def create_email_campaign_from_leads(
                     continue
                 
                 # Create queue entry
-                queue_entry = EmailQueue(
-                    campaign_id=email_campaign.id,
-                    lead_id=lead_id,
-                    recipient_email=recipient_email,
-                    subject=subject,
-                    body=body,
-                    status="pending",
-                    attempt_count=0,
-                    max_attempts=5,
-                    created_at=now,
-                )
-                s.add(queue_entry)
-                queued_count += 1
+                try:
+                    with s.begin_nested():
+                        s.add(
+                            EmailQueue(
+                                campaign_id=email_campaign.id,
+                                lead_id=lead_id,
+                                recipient_email=recipient_email,
+                                subject=subject,
+                                body=body,
+                                status="pending",
+                                attempt_count=0,
+                                max_attempts=5,
+                                created_at=now,
+                            )
+                        )
+                        s.flush()
+                    queued_count += 1
+                except IntegrityError:
+                    skipped_count += 1
             
             # Update campaign counts
             s.flush()
@@ -235,65 +242,82 @@ def create_email_campaign_from_leads(
         return False, 0, str(e)
 
 
-def send_queued_campaign_emails(source_campaign_id: int) -> Dict:
+def send_queued_campaign_emails(source_campaign_id: int, batch_size: int = 20) -> Dict:
     """
     Send all pending emails for a campaign.
     
     Returns:
         Dict with sent, failed, errors
     """
+    batch_size = min(max(int(batch_size), 1), 100)
     email_campaign_id = get_outreach_email_campaign_id(source_campaign_id)
     if not email_campaign_id:
-        return {"sent": 0, "failed": 0, "errors": ["No email campaign found"]}
+        return {
+            "success": False,
+            "complete": False,
+            "processed": 0,
+            "sent": 0,
+            "failed": 0,
+            "remaining": 0,
+            "errors": ["No email campaign found"],
+        }
     
     try:
+        pending_emails = get_pending_campaign_emails(email_campaign_id, batch_size)
+        sent = 0
+        failed = 0
+        errors = []
+        for email_data in pending_emails:
+            success, message = process_email(email_data)
+            if success:
+                sent += 1
+            else:
+                failed += 1
+                errors.append(f"Queue item {email_data['id']}: {message}")
+
         with Session() as s:
-            # Get pending emails
-            pending_emails = (
-                s.query(EmailQueue)
+            remaining = (
+                s.query(func.count(EmailQueue.id))
                 .filter(
                     EmailQueue.campaign_id == email_campaign_id,
-                    EmailQueue.status == "pending",
+                    EmailQueue.status.in_(
+                        [
+                            "pending",
+                            "processing",
+                            "retry_scheduled",
+                            "quota_deferred",
+                            "outcome_unknown",
+                        ]
+                    ),
                 )
-                .limit(20)
-                .all()
+                .scalar()
+                or 0
             )
-            
-            sent = 0
-            failed = 0
-            errors = []
-            
-            for email_queue in pending_emails:
-                # Convert to dict for process_email
-                email_data = {
-                    "id": email_queue.id,
-                    "campaign_id": email_queue.campaign_id,
-                    "lead_id": email_queue.lead_id,
-                    "recipient_email": email_queue.recipient_email,
-                    "subject": email_queue.subject,
-                    "body": email_queue.body,
-                    "attempt_count": email_queue.attempt_count,
-                    "max_attempts": email_queue.max_attempts,
-                }
-                
-                success, msg = process_email(email_data)
-                if success:
-                    sent += 1
-                else:
-                    failed += 1
-                    errors.append(f"{email_queue.recipient_email}: {msg}")
-            
-            return {
-                "sent": sent,
-                "failed": failed,
-                "errors": errors[:10],  # First 10 errors
-            }
+        if not pending_emails and remaining:
+            errors.append(
+                "No eligible queue items were processed; the campaign may be paused "
+                "or a scheduled retry may not yet be due."
+            )
+        return {
+            "success": failed == 0 and (bool(pending_emails) or remaining == 0),
+            "complete": remaining == 0,
+            "processed": len(pending_emails),
+            "sent": sent,
+            "failed": failed,
+            "remaining": remaining,
+            "batch_size": batch_size,
+            "errors": errors[:10],
+        }
     
     except Exception as e:
         return {
+            "success": False,
+            "complete": False,
+            "processed": 0,
             "sent": 0,
             "failed": 0,
-            "errors": [str(e)],
+            "remaining": 0,
+            "errors": [f"Queue processing failed: {type(e).__name__}"],
         }
 
 
@@ -331,6 +355,8 @@ def get_campaign_email_stats(source_campaign_id: int) -> Dict:
                 "processing": 0,
                 "cancelled": 0,
                 "retry_scheduled": 0,
+                "quota_deferred": 0,
+                "outcome_unknown": 0,
                 "queued": 0,
                 "skipped": 0,
                 "without_email": without_email,
@@ -355,6 +381,8 @@ def get_campaign_email_stats(source_campaign_id: int) -> Dict:
                 "processing": 0,
                 "cancelled": 0,
                 "retry_scheduled": 0,
+                "quota_deferred": 0,
+                "outcome_unknown": 0,
             }
             
             for status, count in queue_counts:
@@ -386,7 +414,11 @@ def get_campaign_email_stats(source_campaign_id: int) -> Dict:
                 .first()
             )
             stats["queued"] = (
-                stats["pending"] + stats["processing"] + stats["retry_scheduled"]
+                stats["pending"]
+                + stats["processing"]
+                + stats["retry_scheduled"]
+                + stats["quota_deferred"]
+                + stats["outcome_unknown"]
             )
             stats["skipped"] = campaign_counts.skipped_count if campaign_counts else 0
             stats["without_email"] = without_email
@@ -409,6 +441,8 @@ def get_campaign_email_stats(source_campaign_id: int) -> Dict:
             "processing": 0,
             "cancelled": 0,
             "retry_scheduled": 0,
+            "quota_deferred": 0,
+            "outcome_unknown": 0,
             "queued": 0,
             "skipped": 0,
             "without_email": 0,

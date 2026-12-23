@@ -11,7 +11,8 @@ Handles:
 from datetime import datetime, timezone
 from typing import Tuple, List
 
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_, update
+from sqlalchemy.exc import IntegrityError
 
 from backend.db import Session, Lead
 from backend.email_models import EmailCampaign, EmailQueue, EmailLog
@@ -81,6 +82,20 @@ def schedule_campaign(
             if not lead_ids:
                 return False, "No leads selected"
 
+            transition = s.execute(
+                update(EmailCampaign)
+                .where(
+                    EmailCampaign.id == campaign_id,
+                    EmailCampaign.status == "draft",
+                )
+                .values(status="scheduled")
+                .execution_options(synchronize_session=False)
+            )
+            if transition.rowcount != 1:
+                s.rollback()
+                return False, "Campaign is already being scheduled or is no longer a draft."
+            campaign.status = "scheduled"
+
             # De-duplicate submitted IDs so an input list cannot queue the same lead twice.
             requested_ids = list(dict.fromkeys(lead_ids))
             leads = s.query(Lead).filter(Lead.id.in_(requested_ids)).all()
@@ -90,28 +105,34 @@ def schedule_campaign(
             # Create queue entries
             queued_count = 0
             no_email_count = 0
+            duplicate_count = 0
             for lead in leads:
                 if not lead.email:
                     no_email_count += 1
                     continue  # Skip leads without email
 
-                queue_item = EmailQueue(
-                    campaign_id=campaign_id,
-                    lead_id=lead.id,
-                    recipient_email=lead.email,
-                    subject=campaign.subject,
-                    body=campaign.body,
-                    status="pending",
-                )
-                s.add(queue_item)
-                queued_count += 1
+                try:
+                    with s.begin_nested():
+                        s.add(
+                            EmailQueue(
+                                campaign_id=campaign_id,
+                                lead_id=lead.id,
+                                recipient_email=lead.email,
+                                subject=campaign.subject,
+                                body=campaign.body,
+                                status="pending",
+                            )
+                        )
+                        s.flush()
+                    queued_count += 1
+                except IntegrityError:
+                    duplicate_count += 1
 
             # Update campaign
             campaign.total_leads = len(requested_ids)
             campaign.queued_count = queued_count
             campaign.no_email_count = no_email_count
-            campaign.skipped_count = len(requested_ids) - len(leads)
-            campaign.status = "scheduled"
+            campaign.skipped_count = len(requested_ids) - len(leads) + duplicate_count
             campaign.started_at = _utcnow()
 
             s.commit()
@@ -158,7 +179,7 @@ def pause_campaign(campaign_id: int) -> Tuple[bool, str]:
             if not campaign:
                 return False, "Campaign not found"
 
-            if campaign.status == "running":
+            if campaign.status in ("running", "active"):
                 campaign.status = "paused"
                 s.commit()
                 return True, ""
@@ -210,15 +231,24 @@ def stop_campaign(campaign_id: int) -> Tuple[bool, str]:
             campaign.status = "stopped"
             campaign.finished_at = _utcnow()
 
-            # Mark all pending/processing items as cancelled
+            # Cancel work not yet inside SMTP; preserve in-flight outcomes.
             cancelled_count = s.query(EmailQueue).filter(
                 EmailQueue.campaign_id == campaign_id,
-                EmailQueue.status.in_(["pending", "processing", "retry_scheduled"]),
+                or_(
+                    EmailQueue.status.in_(
+                        ["pending", "retry_scheduled", "quota_deferred"]
+                    ),
+                    and_(
+                        EmailQueue.status == "processing",
+                        EmailQueue.send_started_at.is_(None),
+                    ),
+                ),
             ).update(
                 {
                     "status": "cancelled",
                     "claimed_at": None,
                     "claim_token": None,
+                    "claimed_from_status": None,
                     "sender_id": None,
                 },
                 synchronize_session=False,
@@ -297,13 +327,31 @@ def get_campaign_stats(campaign_id: int) -> dict:
             .scalar()
             or 0
         )
+        quota_deferred = (
+            s.query(func.count(EmailQueue.id))
+            .filter(
+                EmailQueue.campaign_id == campaign_id,
+                EmailQueue.status == "quota_deferred",
+            )
+            .scalar()
+            or 0
+        )
+        outcome_unknown = (
+            s.query(func.count(EmailQueue.id))
+            .filter(
+                EmailQueue.campaign_id == campaign_id,
+                EmailQueue.status == "outcome_unknown",
+            )
+            .scalar()
+            or 0
+        )
 
         return {
             "id": campaign.id,
             "name": campaign.name,
             "status": campaign.status,
             "total_leads": campaign.total_leads,
-            "queued": pending + processing + retry_scheduled,
+            "queued": pending + processing + retry_scheduled + quota_deferred + outcome_unknown,
             "skipped": campaign.skipped_count,
             "without_email": campaign.no_email_count,
             "sent": sent,
@@ -312,6 +360,8 @@ def get_campaign_stats(campaign_id: int) -> dict:
             "processing": processing,
             "retry_scheduled": retry_scheduled,
             "cancelled": cancelled,
+            "quota_deferred": quota_deferred,
+            "outcome_unknown": outcome_unknown,
             "created_at": campaign.created_at.isoformat() if campaign.created_at else None,
             "started_at": campaign.started_at.isoformat() if campaign.started_at else None,
             "finished_at": campaign.finished_at.isoformat() if campaign.finished_at else None,

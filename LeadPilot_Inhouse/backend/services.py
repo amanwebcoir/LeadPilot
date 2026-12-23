@@ -1,5 +1,6 @@
 import json
 import ipaddress
+import logging
 import os
 import random
 import re
@@ -26,6 +27,7 @@ _MAX_WEBSITE_RESPONSE_BYTES = 2 * 1024 * 1024
 _ai_throttle_lock = threading.Lock()
 _next_ai_time = 0.0
 _AI_MIN_GAP_SEC = 1.2
+logger = logging.getLogger(__name__)
 
 
 def get_model() -> str:
@@ -290,10 +292,10 @@ def ai(
         chain = _get_fallback_chain("general")
         if chain:
             return ai_with_fallback(prompt=prompt, system=system, task_type="general")
-    except Exception as _e:
-        import logging as _logging
-        _logging.getLogger(__name__).warning(
-            "Multi-provider manager error, falling back to direct Groq: %s", _e
+    except Exception as e:
+        logger.warning(
+            "Multi-provider manager unavailable; attempting configured Groq fallback (%s).",
+            type(e).__name__,
         )
 
     # Legacy direct Groq fallback
@@ -351,9 +353,42 @@ def _ai_for_task(prompt: str, system: str, task_type: str) -> tuple[bool, str]:
         chain = _get_fallback_chain(task_type)
         if chain:
             return ai_with_fallback(prompt=prompt, system=system, task_type=task_type)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning(
+            "Task-aware AI provider routing unavailable; using configured fallback (%s).",
+            type(e).__name__,
+        )
     return ai(prompt, system)
+
+
+def _ai_for_task_with_model(
+    prompt: str,
+    system: str,
+    task_type: str,
+) -> tuple[bool, str, str]:
+    """Return the model that actually handled the request, not the first candidate."""
+    try:
+        from backend.ai_provider import _get_fallback_chain, execute_ai_request
+
+        chain = _get_fallback_chain(task_type)
+        request_task = task_type
+        if not chain:
+            chain = _get_fallback_chain("general")
+            request_task = "general"
+        if chain:
+            result = execute_ai_request(
+                prompt=prompt,
+                system=system,
+                task_type=request_task,
+            )
+            model = f"{result.provider}/{result.model_id}" if result.success else ""
+            return result.success, result.content or result.error_message, model
+    except Exception as e:
+        logger.warning("AI request failed before provider execution (%s).", type(e).__name__)
+        return False, "AI provider configuration or request failed.", ""
+
+    success, response = ai(prompt, system)
+    return success, response, get_model() if success else ""
 
 
 def parse_email_draft(raw: str) -> tuple[str, str]:
@@ -432,7 +467,9 @@ def scrape_google_maps(
     if not query:
         raise ValueError("Google Maps search query is required.")
 
-    target = min(max(int(limit), 1), 100)
+    target = int(limit)
+    if target < 1:
+        raise ValueError("Lead target must be a positive integer.")
     max_pages = max(1, (target + 19) // 20 + 1)
     headers = {"X-API-KEY": key, "Content-Type": "application/json"}
 
@@ -712,21 +749,11 @@ def audit_site(url: str, business_name: str = "", category: str = "") -> dict:
             '  "outreach_suggestions": "Practical outreach angle, best hook, and suggested next step"\n'
             "}"
         )
-        ai_ok, ai_text = _ai_for_task(
+        ai_ok, ai_text, actual_model_used = _ai_for_task_with_model(
             prompt,
             system="You are a practical B2B growth analyst. Output valid JSON only, no markdown fences, no fake claims.",
             task_type="website_audit",
         )
-
-        # Determine which model actually handled the request
-        actual_model_used = get_model()
-        try:
-            from backend.ai_provider import _get_fallback_chain
-            chain = _get_fallback_chain("website_audit")
-            if chain and ai_ok:
-                actual_model_used = f"{chain[0]['provider_name']}/{chain[0]['model_id']}"
-        except Exception:
-            pass
 
         if ai_ok:
             parsed = _parse_structured_report(ai_text)

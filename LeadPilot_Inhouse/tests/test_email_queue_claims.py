@@ -6,14 +6,23 @@ from datetime import timedelta
 import pytest
 
 from backend.db import Base, Campaign, Lead, Session, engine
-from backend.email_models import EmailCampaign, EmailLog, EmailQueue, EmailSender
+from backend.email_models import (
+    EmailCampaign,
+    EmailLog,
+    EmailQueue,
+    EmailSender,
+    SMTPQuotaPause,
+)
 from backend.email_queue import (
     _PROCESSING_LOCK_TIMEOUT,
     _utcnow,
     get_pending_emails,
     get_retry_emails,
+    _mark_send_started,
     process_email,
 )
+from backend.email_campaign import stop_campaign
+from backend.email_sender import resume_smtp_quota_pause
 
 Base.metadata.create_all(engine)
 
@@ -74,6 +83,7 @@ def queue_item():
             synchronize_session=False
         )
         session.query(EmailSender).delete(synchronize_session=False)
+        session.query(SMTPQuotaPause).delete(synchronize_session=False)
         session.query(Lead).filter_by(id=lead_id).delete(synchronize_session=False)
         session.query(Campaign).filter_by(id=source_campaign_id).delete(
             synchronize_session=False
@@ -249,3 +259,147 @@ def test_database_sender_network_failure_retries_without_invalidating_credential
         assert queue.attempt_count == 1
         assert sender.health_status == "healthy"
         assert sender.total_failed == 1
+
+
+def test_paused_or_stopped_campaigns_are_not_claimed(queue_item):
+    with Session() as session:
+        campaign = session.get(EmailCampaign, queue_item["campaign_id"])
+        campaign.status = "paused"
+        session.commit()
+
+    assert get_pending_emails(batch_size=1) == []
+    success, message = process_email(dict(queue_item))
+    assert success is False
+    assert "already claimed or unavailable" in message
+
+    with Session() as session:
+        queue = session.get(EmailQueue, queue_item["id"])
+        assert queue.status == "pending"
+        campaign = session.get(EmailCampaign, queue_item["campaign_id"])
+        campaign.status = "stopped"
+        session.commit()
+    assert get_pending_emails(batch_size=1) == []
+
+
+def test_pause_after_claim_prevents_smtp_start(queue_item, monkeypatch):
+    from backend import email_queue
+
+    claimed = get_pending_emails(batch_size=1)[0]
+    with Session() as session:
+        campaign = session.get(EmailCampaign, queue_item["campaign_id"])
+        campaign.status = "paused"
+        session.commit()
+    monkeypatch.setattr(
+        email_queue,
+        "get_next_eligible_sender",
+        lambda: (_ for _ in ()).throw(AssertionError("SMTP sender must not be selected")),
+    )
+
+    success, message = process_email(claimed)
+
+    assert success is False
+    assert "not active" in message
+    with Session() as session:
+        queue = session.get(EmailQueue, queue_item["id"])
+        assert queue.status == "pending"
+        assert queue.claim_token is None
+
+
+def test_stop_preserves_an_inflight_smtp_claim_until_result(queue_item, monkeypatch):
+    from backend import email_queue
+
+    sender = EmailSender(
+        smtp_host="smtp.example.com",
+        smtp_port=587,
+        encryption_type="starttls",
+        username="mock@example.com",
+        encrypted_password="unused",
+        sender_email="mock@example.com",
+        health_status="healthy",
+    )
+    monkeypatch.setattr(email_queue, "get_next_eligible_sender", lambda: (sender, ""))
+    entered_send = threading.Event()
+    finish_send = threading.Event()
+
+    def mocked_send(*args):
+        entered_send.set()
+        assert finish_send.wait(timeout=5)
+        return True, "SMTP accepted"
+
+    monkeypatch.setattr(email_queue, "send_email_via_sender", mocked_send)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(process_email, dict(queue_item))
+        assert entered_send.wait(timeout=5)
+        assert stop_campaign(queue_item["campaign_id"])[0] is True
+        with Session() as session:
+            queue = session.get(EmailQueue, queue_item["id"])
+            assert queue.status == "processing"
+            assert queue.send_started_at is not None
+        finish_send.set()
+        assert future.result(timeout=10)[0] is True
+
+    with Session() as session:
+        assert session.get(EmailQueue, queue_item["id"]).status == "sent"
+
+
+def test_quota_response_pauses_delivery_and_defers_without_retry(queue_item, monkeypatch):
+    from backend import email_queue
+
+    sender = EmailSender(
+        smtp_host="smtp.example.com",
+        smtp_port=587,
+        encryption_type="starttls",
+        username="env@example.com",
+        encrypted_password="encrypted-dummy",
+        sender_email="env@example.com",
+    )
+    monkeypatch.setattr(email_queue, "get_next_eligible_sender", lambda: (sender, ""))
+    monkeypatch.setattr(
+        email_queue,
+        "send_email_via_sender",
+        lambda *args: (False, "SMTP daily sending quota exceeded (550 5.4.5)."),
+    )
+
+    success, message = process_email(dict(queue_item))
+
+    assert success is False
+    assert "paused" in message
+    with Session() as session:
+        queue = session.get(EmailQueue, queue_item["id"])
+        pause = session.query(SMTPQuotaPause).filter_by(is_paused=True).one()
+        assert queue.status == "quota_deferred"
+        assert queue.attempt_count == 0
+        assert pause.sender_kind == "environment"
+        assert pause.sender_key.startswith("env:")
+        assert not hasattr(pause, "encrypted_password")
+
+    from backend import email_sender
+
+    monkeypatch.setattr(
+        email_sender,
+        "_get_environment_sender",
+        lambda: (_ for _ in ()).throw(AssertionError("Quota pause must prevent fallback")),
+    )
+    selected, pause_message = email_sender.get_next_eligible_sender()
+    assert selected is None
+    assert "paused" in pause_message
+
+    assert resume_smtp_quota_pause(pause.id)[0] is True
+    with Session() as session:
+        assert session.get(EmailQueue, queue_item["id"]).status == "pending"
+
+
+def test_send_started_expiry_becomes_unknown_not_retry(queue_item):
+    claimed = get_pending_emails(batch_size=1)[0]
+    assert _mark_send_started(queue_item["id"], claimed["claim_token"])
+    with Session() as session:
+        queue = session.get(EmailQueue, queue_item["id"])
+        queue.claimed_at = _utcnow() - _PROCESSING_LOCK_TIMEOUT - timedelta(seconds=1)
+        session.commit()
+
+    assert get_pending_emails(batch_size=1) == []
+    with Session() as session:
+        queue = session.get(EmailQueue, queue_item["id"])
+        log = session.query(EmailLog).filter_by(queue_id=queue_item["id"]).one()
+        assert queue.status == "outcome_unknown"
+        assert log.status == "outcome_unknown"

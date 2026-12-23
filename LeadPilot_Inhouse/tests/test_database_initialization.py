@@ -36,6 +36,33 @@ def test_importing_database_models_does_not_create_or_migrate_database():
         assert not database_path.exists()
 
 
+def test_fastapi_application_starts_and_stops_with_isolated_database():
+    with tempfile.TemporaryDirectory(prefix="leadpilot-startup-") as directory:
+        database_path = Path(directory) / "startup.sqlite"
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """
+from fastapi.testclient import TestClient
+from app import app
+with TestClient(app, base_url='http://127.0.0.1') as client:
+    response = client.get('/')
+    assert response.status_code == 200
+from backend.email_runner import _email_runner_thread
+assert _email_runner_thread is None
+""",
+            ],
+            cwd=PROJECT_ROOT,
+            env=_subprocess_env(database_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        assert result.returncode == 0, result.stderr
+
+
 def test_versioned_migration_preserves_existing_rows_and_adds_schema():
     with tempfile.TemporaryDirectory(prefix="leadpilot-migration-") as directory:
         database_path = Path(directory) / "legacy.sqlite"
@@ -80,6 +107,9 @@ from sqlalchemy import inspect, text
 from backend.db import engine, initialize_database
 initialize_database()
 columns = {column['name'] for column in inspect(engine).get_columns('email_campaigns')}
+tables = set(inspect(engine).get_table_names())
+queue_columns = {column['name'] for column in inspect(engine).get_columns('email_queue')}
+pause_columns = {column['name'] for column in inspect(engine).get_columns('smtp_quota_pauses')}
 with engine.connect() as connection:
     row = connection.execute(
         text('SELECT id, name, status FROM email_campaigns WHERE id=7')
@@ -88,8 +118,11 @@ with engine.connect() as connection:
         text('SELECT version FROM leadpilot_schema_migrations')
     ).scalars().all()
 assert {'source_campaign_id', 'skipped_count', 'no_email_count'} <= columns
+assert {'claimed_from_status', 'send_started_at', 'quota_deferred_from_status'} <= queue_columns
+assert {'sender_key', 'is_paused', 'resumed_at'} <= pause_columns
+assert 'smtp_quota_pauses' in tables
 assert row == (7, 'Existing campaign', 'paused')
-assert versions == [1]
+assert versions == [1, 2, 3, 4, 5]
 """,
             ],
             cwd=PROJECT_ROOT,
@@ -111,4 +144,57 @@ assert versions == [1]
         finally:
             connection.close()
         assert row == (7, "Existing campaign", "paused", 4, 2)
-        assert migration_versions == [(1,)]
+        assert migration_versions == [(1,), (2,), (3,), (4,), (5,)]
+
+
+def test_duplicate_queue_migration_fails_without_deleting_existing_rows():
+    with tempfile.TemporaryDirectory(prefix="leadpilot-duplicate-migration-") as directory:
+        database_path = Path(directory) / "duplicates.sqlite"
+        script = """
+from sqlalchemy import text
+from backend.db import Campaign, Lead, Session, engine, initialize_database
+from backend.email_models import EmailCampaign, EmailQueue
+
+initialize_database()
+with engine.begin() as connection:
+    connection.execute(text('DROP INDEX uq_email_queue_campaign_lead'))
+with Session() as session:
+    source = Campaign(name='Duplicate migration source')
+    session.add(source)
+    session.flush()
+    lead = Lead(campaign_id=source.id, business_name='Duplicate migration lead', address='1 Main')
+    campaign = EmailCampaign(name='Duplicate migration campaign', status='draft')
+    session.add_all([lead, campaign])
+    session.flush()
+    session.add_all([
+        EmailQueue(campaign_id=campaign.id, lead_id=lead.id, recipient_email='one@example.com'),
+        EmailQueue(campaign_id=campaign.id, lead_id=lead.id, recipient_email='two@example.com'),
+    ])
+    session.commit()
+with engine.begin() as connection:
+    connection.execute(text('DELETE FROM leadpilot_schema_migrations WHERE version IN (2, 3)'))
+try:
+    initialize_database()
+except RuntimeError as error:
+    assert 'existing duplicate' in str(error)
+else:
+    raise AssertionError('duplicate migration should fail safely')
+with engine.connect() as connection:
+    rows = connection.execute(text('SELECT COUNT(*) FROM email_queue')).scalar_one()
+    print(f'preserved_queue_rows={rows}')
+"""
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                script,
+            ],
+            cwd=PROJECT_ROOT,
+            env=_subprocess_env(database_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert "preserved_queue_rows=2" in result.stdout

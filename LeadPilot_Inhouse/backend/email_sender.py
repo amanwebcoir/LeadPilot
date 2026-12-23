@@ -11,14 +11,15 @@ Handles:
 """
 
 import os
+import hashlib
 import threading
 from datetime import datetime, timedelta, timezone
 from typing import Tuple
 
-from sqlalchemy import func, and_
+from sqlalchemy import func, and_, or_
 
 from backend.db import Session
-from backend.email_models import EmailSender, SMTPRotationState, EmailLog
+from backend.email_models import EmailSender, SMTPRotationState, EmailLog, SMTPQuotaPause, EmailQueue
 from backend.email_service import send_smtp_email, test_smtp_connection
 from backend.security import decrypt_key, encrypt_key
 
@@ -30,6 +31,94 @@ _environment_sender_cache: EmailSender | None = None
 def _utcnow() -> datetime:
     """Get current UTC datetime without tzinfo (for SQLAlchemy compatibility)."""
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _sender_quota_key(sender: EmailSender) -> tuple[str, str]:
+    if sender.id is not None:
+        return f"db:{sender.id}", "database"
+    identity = "\0".join(
+        (
+            (sender.smtp_host or "").strip().casefold(),
+            str(sender.smtp_port),
+            (sender.username or "").strip().casefold(),
+            (sender.sender_email or "").strip().casefold(),
+        )
+    )
+    return f"env:{hashlib.sha256(identity.encode('utf-8')).hexdigest()}", "environment"
+
+
+def has_active_quota_pause() -> bool:
+    with Session() as s:
+        return s.query(SMTPQuotaPause.id).filter_by(is_paused=True).first() is not None
+
+
+def record_smtp_quota_pause(sender: EmailSender) -> None:
+    sender_key, sender_kind = _sender_quota_key(sender)
+    with Session() as s:
+        pause = s.query(SMTPQuotaPause).filter_by(sender_key=sender_key).first()
+        if pause is None:
+            pause = SMTPQuotaPause(
+                sender_key=sender_key,
+                sender_kind=sender_kind,
+                sender_id=sender.id,
+                sender_label=sender.sender_email or sender.username,
+                reason="Daily sending quota exceeded",
+                is_paused=True,
+                paused_at=_utcnow(),
+                resumed_at=None,
+            )
+            s.add(pause)
+        else:
+            pause.is_paused = True
+            pause.paused_at = _utcnow()
+            pause.resumed_at = None
+        s.commit()
+
+
+def get_smtp_quota_pauses() -> list[dict]:
+    with Session() as s:
+        pauses = (
+            s.query(SMTPQuotaPause)
+            .filter_by(is_paused=True)
+            .order_by(SMTPQuotaPause.paused_at.asc(), SMTPQuotaPause.id.asc())
+            .all()
+        )
+        return [
+            {
+                "id": pause.id,
+                "sender_kind": pause.sender_kind,
+                "sender_label": pause.sender_label,
+                "reason": pause.reason,
+                "paused_at": pause.paused_at.isoformat() if pause.paused_at else None,
+            }
+            for pause in pauses
+        ]
+
+
+def resume_smtp_quota_pause(pause_id: int) -> tuple[bool, str]:
+    with Session() as s:
+        pause = s.get(SMTPQuotaPause, pause_id)
+        if pause is None:
+            return False, "Quota pause not found."
+        if pause.is_paused:
+            pause.is_paused = False
+            pause.resumed_at = _utcnow()
+        still_paused = s.query(SMTPQuotaPause.id).filter_by(is_paused=True).first()
+        if still_paused is None:
+            deferred = (
+                s.query(EmailQueue)
+                .filter(EmailQueue.status == "quota_deferred")
+                .all()
+            )
+            for queue in deferred:
+                queue.status = (
+                    queue.quota_deferred_from_status
+                    if queue.quota_deferred_from_status in ("pending", "retry_scheduled")
+                    else "pending"
+                )
+                queue.quota_deferred_from_status = None
+        s.commit()
+        return True, "SMTP queue resumed. Confirm that the provider quota has reset before sending."
 
 
 def _get_environment_sender() -> Tuple[EmailSender | None, str]:
@@ -175,6 +264,11 @@ def get_next_eligible_sender() -> Tuple[EmailSender | None, str]:
         (sender_object or None, error_message)
     """
     with _rr_lock:
+        if has_active_quota_pause():
+            return None, (
+                "SMTP delivery is paused after a provider daily-quota response. "
+                "Manually resume after the provider quota resets."
+            )
         with Session() as s:
             # Get or create rotation state
             rotation = s.query(SMTPRotationState).filter_by(name="default").first()
@@ -194,6 +288,10 @@ def get_next_eligible_sender() -> Tuple[EmailSender | None, str]:
                     EmailSender.enabled == True,
                     EmailSender.production_active == True,
                     EmailSender.health_status == "healthy",  # ONLY healthy
+                    or_(
+                        EmailSender.cooldown_until.is_(None),
+                        EmailSender.cooldown_until <= now,
+                    ),
                 )
                 .order_by(EmailSender.priority.asc(), EmailSender.id.asc())
                 .all()
@@ -233,48 +331,51 @@ def get_next_eligible_sender() -> Tuple[EmailSender | None, str]:
                     error_msg += f"\n{environment_error}"
                 return None, error_msg
 
-            # Find next sender after last_id
-            next_sender = None
-            for sender in eligible:
-                if sender.id > last_id:
-                    next_sender = sender
-                    break
-
-            # Wrap around if no sender found after last_id
-            if not next_sender:
-                next_sender = eligible[0]
-
-            # Check hourly and daily limits
+            # Start after the last successful selection and check every account's app limits.
             today = now.date()
             hour_ago = now - timedelta(hours=1)
-
-            hourly_sent = (
-                s.query(func.count(EmailLog.id))
-                .filter(
-                    EmailLog.sender_id == next_sender.id,
-                    EmailLog.created_at >= hour_ago,
-                    EmailLog.status == "sent",
+            candidates = [sender for sender in eligible if sender.id > last_id]
+            candidates.extend(sender for sender in eligible if sender.id <= last_id)
+            next_sender = None
+            limit_reasons = []
+            for candidate in candidates:
+                hourly_sent = (
+                    s.query(func.count(EmailLog.id))
+                    .filter(
+                        EmailLog.sender_id == candidate.id,
+                        EmailLog.created_at >= hour_ago,
+                        EmailLog.status == "sent",
+                    )
+                    .scalar()
+                    or 0
                 )
-                .scalar()
-                or 0
-            )
-
-            daily_sent = (
-                s.query(func.count(EmailLog.id))
-                .filter(
-                    EmailLog.sender_id == next_sender.id,
-                    func.date(EmailLog.created_at) == today,
-                    EmailLog.status == "sent",
+                daily_sent = (
+                    s.query(func.count(EmailLog.id))
+                    .filter(
+                        EmailLog.sender_id == candidate.id,
+                        func.date(EmailLog.created_at) == today,
+                        EmailLog.status == "sent",
+                    )
+                    .scalar()
+                    or 0
                 )
-                .scalar()
-                or 0
-            )
+                if hourly_sent >= candidate.hourly_limit:
+                    limit_reasons.append(
+                        f"{candidate.sender_email} hourly limit reached "
+                        f"({hourly_sent}/{candidate.hourly_limit})"
+                    )
+                    continue
+                if daily_sent >= candidate.daily_limit:
+                    limit_reasons.append(
+                        f"{candidate.sender_email} daily limit reached "
+                        f"({daily_sent}/{candidate.daily_limit})"
+                    )
+                    continue
+                next_sender = candidate
+                break
 
-            if hourly_sent >= next_sender.hourly_limit:
-                return None, f"Sender {next_sender.sender_email} hourly limit reached ({hourly_sent}/{next_sender.hourly_limit})"
-
-            if daily_sent >= next_sender.daily_limit:
-                return None, f"Sender {next_sender.sender_email} daily limit reached ({daily_sent}/{next_sender.daily_limit})"
+            if next_sender is None:
+                return None, "No sender is within its application rate limits: " + "; ".join(limit_reasons)
 
             # Update rotation pointer
             rotation.last_sender_id = next_sender.id

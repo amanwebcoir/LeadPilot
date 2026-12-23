@@ -28,12 +28,9 @@
       <input type="hidden" name="redirect_to" value="/campaigns">
       <div class="batchbar">
         <label class="inlinecheck"><input type="checkbox" id="select-all"> Select all</label>
-        <select name="target_count" title="Leads per campaign">
-          <option value="20">20 leads / campaign</option>
-          <option value="40">40 leads / campaign</option>
-          <option value="60">60 leads / campaign</option>
-          <option value="100">100 leads / campaign</option>
-        </select>
+        <label>Leads per campaign
+          <input type="number" name="target_count" value="20" min="1" required>
+        </label>
         <button type="submit">Run selected on Google Maps</button>
       </div>
       {% for c in campaigns %}

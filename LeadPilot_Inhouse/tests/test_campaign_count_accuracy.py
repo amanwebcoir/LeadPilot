@@ -1,4 +1,6 @@
 import uuid
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 from backend.db import Base, Campaign, Lead, Session, engine
 from backend.email_campaign import create_campaign, get_campaign_stats, schedule_campaign
@@ -119,4 +121,36 @@ def test_outreach_without_email_stats_work_before_queue_campaign_exists():
         assert stats["without_email"] == 2
         assert stats["queued"] == 0
     finally:
+        _cleanup(source_id, lead_ids)
+
+
+def test_concurrent_campaign_scheduling_creates_one_queue_record():
+    _, (source_id, lead_ids) = _create_leads()
+    campaign, error = create_campaign(f"Concurrent schedule {uuid.uuid4().hex}", "Subject", "Body")
+    assert error == ""
+    barrier = threading.Barrier(3)
+
+    def schedule():
+        barrier.wait()
+        return schedule_campaign(campaign.id, [lead_ids[0]])
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(schedule) for _ in range(2)]
+            barrier.wait()
+            results = [future.result(timeout=15) for future in futures]
+
+        assert sum(success for success, _ in results) == 1
+        with Session() as session:
+            rows = session.query(EmailQueue).filter_by(campaign_id=campaign.id).all()
+            assert len(rows) == 1
+    finally:
+        with Session() as session:
+            session.query(EmailQueue).filter_by(campaign_id=campaign.id).delete(
+                synchronize_session=False
+            )
+            session.query(EmailCampaign).filter_by(id=campaign.id).delete(
+                synchronize_session=False
+            )
+            session.commit()
         _cleanup(source_id, lead_ids)

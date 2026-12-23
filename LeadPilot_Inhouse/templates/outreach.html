@@ -9,6 +9,34 @@
       <h3>Email Outreach Studio</h3>
       <p>Select campaign → auto-generate from intelligence → send all with one button.</p>
     </div>
+    <button type="button" class="smallbtn accentbtn" onclick="toggleCreateCampaign()" id="btn-toggle-create-campaign">+ Create Campaign</button>
+  </div>
+
+  {# Inline Create Campaign Form (restored) #}
+  <div id="create-campaign-panel" style="display:none;margin-bottom:24px;padding:16px;border:1px solid #e2e8f0;border-radius:8px;background:#f8fafc">
+    <h4 style="margin:0 0 6px">Create campaign</h4>
+    <p style="margin:0 0 12px;font-size:13px;color:#666">Each campaign auto-builds a Google Maps query from its category and location.</p>
+    <form method="post" action="/campaigns">
+      <input type="hidden" name="redirect_to" value="/outreach">
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:12px">
+        <div>
+          <label>Campaign name</label>
+          <input name="name" required placeholder="e.g. Dentists · Noida">
+        </div>
+        <div>
+          <label>Industry / category</label>
+          <input name="category" required placeholder="Dental Clinic">
+        </div>
+        <div>
+          <label>Target location</label>
+          <input name="location" required placeholder="Noida, India">
+        </div>
+      </div>
+      <div style="display:flex;gap:8px">
+        <button type="submit" class="smallbtn">Create campaign</button>
+        <button type="button" class="smallbtn secondary" onclick="toggleCreateCampaign()">Cancel</button>
+      </div>
+    </form>
   </div>
 
   {# Campaign Selector #}
@@ -94,6 +122,13 @@
 <script>
 let selectedCampaignId = null;
 let currentStats = null;
+
+// Toggle inline Create Campaign form
+function toggleCreateCampaign() {
+  const panel = document.getElementById('create-campaign-panel');
+  if (!panel) return;
+  panel.style.display = panel.style.display === 'none' ? 'block' : 'none';
+}
 
 // Load campaign selector on init
 async function initCampaigns() {
@@ -211,12 +246,15 @@ async function sendEmails() {
     const result = await res.json();
     
     if (result.success) {
-      showSuccess(`✓ Sent ${result.sent} emails${result.failed > 0 ? `, ${result.failed} failed` : ''}`);
-      await refreshStats();
-      await loadEmailLogs();
+      showSuccess(
+        `✓ Sent ${result.sent} emails. ${result.remaining} remain in the queue` +
+        `${result.complete ? '' : ` (batch limit ${result.batch_size}; click Send All again)`}.`
+      );
     } else {
-      showError(`✗ Failed: ${result.error}`);
+      showError(`✗ Processed ${result.processed || 0}; ${result.sent || 0} sent, ${result.failed || 0} failed. ${(result.errors || []).join('; ')}`);
     }
+    await refreshStats();
+    await loadEmailLogs();
   } catch (e) {
     showError(`Request failed: ${e}`);
   } finally {
@@ -230,11 +268,18 @@ async function loadEmailLogs() {
   if (!selectedCampaignId) return;
   
   try {
-    const res = await fetch(`/api/outreach/campaign/${selectedCampaignId}/logs?limit=20`);
-    const data = await res.json();
+    const [logsResponse, queueResponse] = await Promise.all([
+      fetch(`/api/outreach/campaign/${selectedCampaignId}/logs?limit=20`),
+      fetch(`/api/outreach/campaign/${selectedCampaignId}/queue-items?limit=50`)
+    ]);
+    const [data, queueData] = await Promise.all([
+      logsResponse.json(),
+      queueResponse.json()
+    ]);
     const logs = data.logs || [];
+    const queueItems = queueData.items || [];
     
-    if (logs.length === 0) {
+    if (logs.length === 0 && queueItems.length === 0) {
       document.getElementById('email-logs-section').style.display = 'none';
       return;
     }
@@ -270,10 +315,59 @@ async function loadEmailLogs() {
           `).join('')}
         </table>
       </div>
+      ${queueItems.length ? `
+        <h4 style="margin:20px 0 12px">Manual queue recovery</h4>
+        <div class="tablewrap">
+          <table>
+            <tr><th>RECIPIENT</th><th>STATUS</th><th>ATTEMPTS</th><th>ACTION</th></tr>
+            ${queueItems.map(item => `
+              <tr>
+                <td><small>${item.recipient}</small></td>
+                <td><span class="pill ${item.status === 'failed' ? 'status-error' : 'status-idle'}">${item.status.toUpperCase()}</span></td>
+                <td><small>${item.attempt_count}</small></td>
+                <td>
+                  ${item.status === 'failed'
+                    ? `<button class="smallbtn secondary" onclick="retryQueueItem(${item.id})">Retry</button>`
+                    : `<button class="smallbtn secondary" onclick="resolveUnknownQueueItem(${item.id}, 'assume_sent')">Mark sent</button>
+                       <button class="smallbtn danger" onclick="resolveUnknownQueueItem(${item.id}, 'retry_with_duplicate_risk')">Retry (duplicate risk)</button>`}
+                </td>
+              </tr>
+            `).join('')}
+          </table>
+        </div>
+      ` : ''}
     `;
     document.getElementById('email-logs-table').innerHTML = logsHtml;
   } catch (e) {
     console.error('Failed to load logs:', e);
+  }
+}
+
+async function retryQueueItem(queueId) {
+  if (!confirm('Schedule this failed email for a manual retry?')) return;
+  await updateQueueItem(`/api/email/queue/${queueId}/retry`);
+}
+
+async function resolveUnknownQueueItem(queueId, action) {
+  const prompt = action === 'assume_sent'
+    ? 'Confirm you want to treat this message as sent. Check the recipient mailbox first.'
+    : 'This may send a duplicate if SMTP accepted the first attempt. Continue?';
+  if (!confirm(prompt)) return;
+  const body = new FormData();
+  body.append('action', action);
+  await updateQueueItem(`/api/email/queue/${queueId}/resolve-unknown`, body);
+}
+
+async function updateQueueItem(url, body) {
+  try {
+    const res = await fetch(url, { method: 'POST', body });
+    const result = await res.json();
+    if (!res.ok || !result.ok) throw new Error(result.error || 'Queue action failed.');
+    showSuccess(result.message);
+    await refreshStats();
+    await loadEmailLogs();
+  } catch (e) {
+    showError(`Queue action failed: ${e.message || e}`);
   }
 }
 

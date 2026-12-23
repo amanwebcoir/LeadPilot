@@ -48,6 +48,14 @@ class EmailSender(Base):
     last_test_error: Mapped[str] = mapped_column(String(500), default="")
     last_sent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
+    # IMAP configuration for reply synchronization
+    imap_host: Mapped[str] = mapped_column(String(255), default="")
+    imap_port: Mapped[int] = mapped_column(Integer, default=993)
+    imap_username: Mapped[str] = mapped_column(String(255), default="")
+    imap_encrypted_password: Mapped[str] = mapped_column(Text, default="")
+    imap_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    last_imap_sync_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 
@@ -113,7 +121,7 @@ class EmailQueue(Base):
     subject: Mapped[str] = mapped_column(String(500), default="")
     body: Mapped[str] = mapped_column(Text, default="")
 
-    status: Mapped[str] = mapped_column(String(30), default="pending")  # pending, processing, sent, failed, cancelled, retry_scheduled
+    status: Mapped[str] = mapped_column(String(30), default="pending")  # pending, processing, sent, failed, cancelled, retry_scheduled, quota_deferred, outcome_unknown
     sender_id: Mapped[int | None] = mapped_column(ForeignKey("email_senders.id"), nullable=True)
 
     attempt_count: Mapped[int] = mapped_column(Integer, default=0)
@@ -124,10 +132,14 @@ class EmailQueue(Base):
     retry_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     claim_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    claimed_from_status: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    send_started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    quota_deferred_from_status: Mapped[str | None] = mapped_column(String(30), nullable=True)
 
     __table_args__ = (
         Index("ix_email_queue_status_retry", "status", "retry_at"),
         Index("ix_email_queue_campaign", "campaign_id"),
+        Index("uq_email_queue_campaign_lead", "campaign_id", "lead_id", unique=True),
     )
 
 
@@ -139,6 +151,7 @@ class EmailLog(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     campaign_id: Mapped[int | None] = mapped_column(ForeignKey("email_campaigns.id", ondelete="SET NULL"), nullable=True)
     lead_id: Mapped[int | None] = mapped_column(ForeignKey("leads.id", ondelete="SET NULL"), nullable=True)
+    queue_id: Mapped[int | None] = mapped_column(ForeignKey("email_queue.id", ondelete="SET NULL"), nullable=True)
 
     recipient: Mapped[str] = mapped_column(String(255), default="")
     sender_id: Mapped[int | None] = mapped_column(ForeignKey("email_senders.id"), nullable=True)
@@ -155,6 +168,27 @@ class EmailLog(Base):
     __table_args__ = (
         Index("ix_email_logs_campaign", "campaign_id"),
         Index("ix_email_logs_created", "created_at"),
+        Index("ix_email_logs_queue", "queue_id"),
+    )
+
+
+class SMTPQuotaPause(Base):
+    """Persistent provider-quota pause without storing SMTP credentials."""
+
+    __tablename__ = "smtp_quota_pauses"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    sender_key: Mapped[str] = mapped_column(String(80), unique=True, nullable=False)
+    sender_kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    sender_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    sender_label: Mapped[str] = mapped_column(String(255), default="")
+    reason: Mapped[str] = mapped_column(String(255), default="Daily sending quota exceeded")
+    is_paused: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    paused_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    resumed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    __table_args__ = (
+        Index("ix_smtp_quota_pauses_active", "is_paused"),
     )
 
 

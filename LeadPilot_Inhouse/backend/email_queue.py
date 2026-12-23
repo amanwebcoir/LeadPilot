@@ -13,7 +13,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Tuple
 
-from sqlalchemy import and_, func, or_, update
+from sqlalchemy import and_, func, or_, select, update
 
 from backend.db import Session
 from backend.email_models import (
@@ -22,8 +22,14 @@ from backend.email_models import (
     EmailCampaign,
     EmailSender,
     EmailSuppression,
+    SMTPQuotaPause,
 )
-from backend.email_sender import get_next_eligible_sender, send_email_via_sender, mark_sender_cooldown
+from backend.email_sender import (
+    get_next_eligible_sender,
+    send_email_via_sender,
+    has_active_quota_pause,
+    record_smtp_quota_pause,
+)
 from backend.email_service import _utcnow
 
 _PROCESSING_LOCK_TIMEOUT = timedelta(minutes=15)
@@ -50,6 +56,7 @@ def _claimable_filter(
         states.append(
             and_(
                 EmailQueue.status == "processing",
+                EmailQueue.send_started_at.is_(None),
                 or_(
                     EmailQueue.claimed_at.is_(None),
                     EmailQueue.claimed_at <= now - _PROCESSING_LOCK_TIMEOUT,
@@ -57,6 +64,56 @@ def _claimable_filter(
             )
         )
     return or_(*states)
+
+
+def _active_campaign_filter(campaign_id: int | None = None):
+    active_campaigns = select(EmailCampaign.id).where(
+        EmailCampaign.status.in_(("running", "active"))
+    )
+    if campaign_id is not None:
+        active_campaigns = active_campaigns.where(EmailCampaign.id == campaign_id)
+    return EmailQueue.campaign_id.in_(active_campaigns)
+
+
+def _recover_expired_send_outcomes(now: datetime) -> None:
+    cutoff = now - _PROCESSING_LOCK_TIMEOUT
+    with Session() as s:
+        expired = (
+            s.query(EmailQueue)
+            .filter(
+                EmailQueue.status == "processing",
+                EmailQueue.send_started_at.is_not(None),
+                or_(
+                    EmailQueue.claimed_at.is_(None),
+                    EmailQueue.claimed_at <= cutoff,
+                ),
+            )
+            .all()
+        )
+        for queue in expired:
+            queue.status = "outcome_unknown"
+            queue.claimed_at = None
+            queue.claim_token = None
+            queue.claimed_from_status = None
+            queue.send_started_at = None
+            s.add(
+                EmailLog(
+                    campaign_id=queue.campaign_id,
+                    lead_id=queue.lead_id,
+                    queue_id=queue.id,
+                    recipient=queue.recipient_email,
+                    sender_id=queue.sender_id,
+                    subject=queue.subject,
+                    status="outcome_unknown",
+                    attempt=queue.attempt_count + 1,
+                    error_message=(
+                        "Worker lease expired after SMTP sending began; delivery outcome "
+                        "is unknown and automatic retry was prevented."
+                    ),
+                )
+            )
+        if expired:
+            s.commit()
 
 
 def _queue_payload(queue: EmailQueue, token: str, claimed_from_status: str) -> dict:
@@ -79,13 +136,16 @@ def _claim_batch(
     include_pending: bool,
     include_retries: bool,
     include_expired: bool,
+    campaign_id: int | None = None,
 ) -> list[dict]:
     now = _utcnow()
+    _recover_expired_send_outcomes(now)
     claimable = _claimable_filter(now, include_pending, include_retries, include_expired)
+    campaign_filter = _active_campaign_filter(campaign_id)
     with Session() as s:
         candidates = (
             s.query(EmailQueue)
-            .filter(claimable)
+            .filter(claimable, campaign_filter)
             .order_by(EmailQueue.created_at.asc(), EmailQueue.id.asc())
             .limit(batch_size)
             .all()
@@ -94,15 +154,21 @@ def _claim_batch(
     claimed = []
     for queue in candidates:
         token = secrets.token_urlsafe(32)
-        claimed_from_status = "pending" if queue.status == "processing" else queue.status
+        claimed_from_status = (
+            queue.claimed_from_status or "pending"
+            if queue.status == "processing"
+            else queue.status
+        )
         with Session() as s:
             result = s.execute(
                 update(EmailQueue)
-                .where(EmailQueue.id == queue.id, claimable)
+                .where(EmailQueue.id == queue.id, claimable, campaign_filter)
                 .values(
                     status="processing",
                     claimed_at=now,
                     claim_token=token,
+                    claimed_from_status=claimed_from_status,
+                    send_started_at=None,
                     sender_id=None,
                 )
                 .execution_options(synchronize_session=False)
@@ -115,6 +181,7 @@ def _claim_batch(
 
 def _claim_one(email_id: int) -> tuple[str, str] | None:
     now = _utcnow()
+    _recover_expired_send_outcomes(now)
     claimable = _claimable_filter(
         now,
         include_pending=True,
@@ -127,12 +194,24 @@ def _claim_one(email_id: int) -> tuple[str, str] | None:
             return None
         s.commit()
 
-        claimed_from_status = "pending" if current_status == "processing" else current_status
+        current = s.get(EmailQueue, email_id)
+        claimed_from_status = (
+            current.claimed_from_status or "pending"
+            if current_status == "processing"
+            else current_status
+        )
         token = secrets.token_urlsafe(32)
         result = s.execute(
             update(EmailQueue)
-            .where(EmailQueue.id == email_id, claimable)
-            .values(status="processing", claimed_at=now, claim_token=token, sender_id=None)
+            .where(EmailQueue.id == email_id, claimable, _active_campaign_filter())
+            .values(
+                status="processing",
+                claimed_at=now,
+                claim_token=token,
+                claimed_from_status=claimed_from_status,
+                send_started_at=None,
+                sender_id=None,
+            )
             .execution_options(synchronize_session=False)
         )
         if result.rowcount != 1:
@@ -147,18 +226,97 @@ def _owns_claim(queue: EmailQueue | None, token: str) -> bool:
 
 def _release_claim(email_id: int, token: str, status: str) -> None:
     with Session() as s:
-        queue = s.get(EmailQueue, email_id)
-        if _owns_claim(queue, token):
-            queue.status = status if status in ("pending", "retry_scheduled") else "pending"
-            queue.claimed_at = None
-            queue.claim_token = None
-            queue.sender_id = None
+        result = s.execute(
+            update(EmailQueue)
+            .where(
+                EmailQueue.id == email_id,
+                EmailQueue.status == "processing",
+                EmailQueue.claim_token == token,
+                EmailQueue.send_started_at.is_(None),
+            )
+            .values(
+                status=status if status in ("pending", "retry_scheduled") else "pending",
+                claimed_at=None,
+                claim_token=None,
+                claimed_from_status=None,
+                sender_id=None,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount:
             s.commit()
 
 
 def _clear_claim(queue: EmailQueue) -> None:
     queue.claimed_at = None
     queue.claim_token = None
+    queue.claimed_from_status = None
+    queue.send_started_at = None
+
+
+def _mark_send_started(email_id: int, token: str) -> bool:
+    active_pause = (
+        select(SMTPQuotaPause.id)
+        .where(SMTPQuotaPause.is_paused == True)
+        .exists()
+    )
+    with Session() as s:
+        result = s.execute(
+            update(EmailQueue)
+            .where(
+                EmailQueue.id == email_id,
+                EmailQueue.status == "processing",
+                EmailQueue.claim_token == token,
+                EmailQueue.send_started_at.is_(None),
+                _active_campaign_filter(),
+                ~active_pause,
+            )
+            .values(send_started_at=_utcnow())
+            .execution_options(synchronize_session=False)
+        )
+        s.commit()
+        return result.rowcount == 1
+
+
+def _defer_for_quota(
+    email_id: int,
+    claim_token: str,
+    claimed_from_status: str,
+    sender: EmailSender | None,
+    message: str,
+) -> None:
+    with Session() as s:
+        queue = s.get(EmailQueue, email_id)
+        if not _owns_claim(queue, claim_token):
+            return
+        queue.status = "quota_deferred"
+        queue.quota_deferred_from_status = (
+            claimed_from_status
+            if claimed_from_status in ("pending", "retry_scheduled")
+            else "pending"
+        )
+        queue.sender_id = sender.id if sender and sender.id is not None else None
+        _clear_claim(queue)
+        s.add(
+            EmailLog(
+                campaign_id=queue.campaign_id,
+                lead_id=queue.lead_id,
+                queue_id=queue.id,
+                recipient=queue.recipient_email,
+                sender_id=queue.sender_id,
+                subject=queue.subject,
+                status="quota_deferred",
+                attempt=(
+                    s.query(func.max(EmailLog.attempt))
+                    .filter(EmailLog.queue_id == queue.id)
+                    .scalar()
+                    or 0
+                )
+                + 1,
+                error_message=message,
+            )
+        )
+        s.commit()
 
 
 def get_pending_emails(batch_size: int = 10) -> list[dict]:
@@ -188,6 +346,16 @@ def get_retry_emails(batch_size: int = 5) -> list[dict]:
         include_pending=False,
         include_retries=True,
         include_expired=False,
+    )
+
+
+def get_pending_campaign_emails(campaign_id: int, batch_size: int = 20) -> list[dict]:
+    return _claim_batch(
+        batch_size,
+        include_pending=True,
+        include_retries=True,
+        include_expired=True,
+        campaign_id=campaign_id,
     )
 
 
@@ -229,6 +397,22 @@ def process_email(email_data: dict) -> Tuple[bool, str]:
             if not _owns_claim(s.get(EmailQueue, email_id), claim_token):
                 return False, "Email queue claim is no longer valid"
 
+    with Session() as s:
+        campaign = s.get(EmailCampaign, campaign_id)
+        if not campaign or campaign.status not in ("running", "active"):
+            _release_claim(email_id, claim_token, claimed_from_status)
+            return False, "Campaign is not active; email remains queued."
+
+    if has_active_quota_pause():
+        _defer_for_quota(
+            email_id,
+            claim_token,
+            claimed_from_status,
+            None,
+            "SMTP queue paused after a provider daily-quota response.",
+        )
+        return False, "SMTP queue paused after a provider daily-quota response."
+
     # Check suppression
     if is_suppressed(recipient_email):
         with Session() as s:
@@ -244,6 +428,7 @@ def process_email(email_data: dict) -> Tuple[bool, str]:
                     EmailLog(
                         campaign_id=campaign_id,
                         lead_id=lead_id,
+                        queue_id=email_id,
                         recipient=recipient_email,
                         subject=subject,
                         status="cancelled",
@@ -257,21 +442,64 @@ def process_email(email_data: dict) -> Tuple[bool, str]:
     # Select sender via round-robin
     sender, err = get_next_eligible_sender()
     if not sender:
+        if has_active_quota_pause():
+            _defer_for_quota(
+                email_id,
+                claim_token,
+                claimed_from_status,
+                None,
+                "SMTP queue paused after a provider daily-quota response.",
+            )
+            return False, "SMTP queue paused after a provider daily-quota response."
         _release_claim(email_id, claim_token, claimed_from_status)
         return False, f"No eligible senders: {err}"
     sender_id = sender.id
     environment_sender = sender_id is None
 
-    # Mark as processing
+    # Record the send boundary atomically with the campaign-state check.
     with Session() as s:
         queue = s.get(EmailQueue, email_id)
         if not _owns_claim(queue, claim_token):
             return False, "Email queue claim is no longer valid"
         queue.sender_id = None if environment_sender else sender_id
         s.commit()
+    if has_active_quota_pause():
+        _defer_for_quota(
+            email_id,
+            claim_token,
+            claimed_from_status,
+            sender,
+            "SMTP queue paused after a provider daily-quota response.",
+        )
+        return False, "SMTP queue paused after a provider daily-quota response."
+    if not _mark_send_started(email_id, claim_token):
+        if has_active_quota_pause():
+            _defer_for_quota(
+                email_id,
+                claim_token,
+                claimed_from_status,
+                sender,
+                "SMTP queue paused after a provider daily-quota response.",
+            )
+        else:
+            _release_claim(email_id, claim_token, claimed_from_status)
+        return False, "Campaign or SMTP quota state changed before sending."
 
     # Send email
     success, response = send_email_via_sender(sender, recipient_email, subject, body)
+
+    from backend.email_service import is_daily_quota_error
+
+    if not success and is_daily_quota_error(response):
+        record_smtp_quota_pause(sender)
+        _defer_for_quota(
+            email_id,
+            claim_token,
+            claimed_from_status,
+            sender,
+            "SMTP daily sending quota exceeded (550 5.4.5).",
+        )
+        return False, "SMTP daily sending quota exceeded; sender paused for manual resume."
 
     # Log attempt and update queue
     with Session() as s:
@@ -279,16 +507,23 @@ def process_email(email_data: dict) -> Tuple[bool, str]:
         if not _owns_claim(queue, claim_token):
             return False, "Email queue claim expired before the send result could be recorded"
 
+        log_attempt = (
+            s.query(func.max(EmailLog.attempt))
+            .filter(EmailLog.queue_id == email_id)
+            .scalar()
+            or 0
+        ) + 1
         queue.attempt_count = attempt_count + 1
         _clear_claim(queue)
 
         log_entry = EmailLog(
             campaign_id=campaign_id,
             lead_id=lead_id,
+            queue_id=email_id,
             recipient=recipient_email,
             sender_id=None if environment_sender else sender_id,
             subject=subject,
-            attempt=queue.attempt_count,
+            attempt=log_attempt,
         )
 
         if success:
@@ -314,10 +549,48 @@ def process_email(email_data: dict) -> Tuple[bool, str]:
 
             s.add(log_entry)
             s.commit()
+
+            # Mirror sent email into Unified Inbox (best-effort; never alters send outcome)
+            try:
+                from backend.services_tracking.unified_inbox import record_outbound_message
+
+                sender_addr = getattr(sender, "sender_email", "") or ""
+                record_outbound_message(
+                    message_id=f"<leadpilot-q-{email_id}@local>",
+                    sender_account_id=None if environment_sender else sender_id,
+                    sender_account_email=sender_addr,
+                    recipient_email=recipient_email,
+                    subject=subject,
+                    body=body,
+                    campaign_id=campaign_id,
+                    lead_id=lead_id,
+                    delivery_status="smtp_accepted",
+                    smtp_response=response or "",
+                )
+            except Exception as _inbox_exc:
+                logger.warning(
+                    "Sent email queue_id=%s could not be mirrored to Unified Inbox (%s).",
+                    email_id,
+                    type(_inbox_exc).__name__,
+                )
+
             return True, "Email sent successfully"
         else:
             log_entry.status = "failed"
             log_entry.error_message = response[:500]
+            if "outcome unknown" in response.lower():
+                queue.status = "outcome_unknown"
+                log_entry.status = "outcome_unknown"
+                log_entry.error_message = (
+                    "SMTP connection ended after sending began; delivery outcome is unknown. "
+                    "Automatic retry was prevented."
+                )
+                s.add(log_entry)
+                s.commit()
+                return False, (
+                    f"Delivery outcome is unknown for queue item {email_id}; "
+                    "manual review is required before retrying."
+                )
 
             # Check if this is a PERMANENT failure (credential issue)
             # Credential failures contain specific error keywords
@@ -327,6 +600,8 @@ def process_email(email_data: dict) -> Tuple[bool, str]:
                 "password decryption failed" in response.lower(),
                 "invalid credentials" in response.lower(),
                 "smtp authentication failed" in response.lower(),
+                "smtp permanent rejection" in response.lower(),
+                "smtp recipient rejected" in response.lower(),
             ])
 
             # Update sender failure count
@@ -365,7 +640,7 @@ def process_email(email_data: dict) -> Tuple[bool, str]:
                 # TEMPORARY FAILURE: Retry with exponential backoff
                 # Schedule retry or mark failed
                 if queue.attempt_count < max_attempts:
-                    # Exponential backoff: 5min, 15min, 45min, 2h, 6h
+                    # Exponential backoff: 5, 15, 45, 135, then at most 360 minutes.
                     backoff_minutes = min(5 * (3 ** (queue.attempt_count - 1)), 360)
                     queue.status = "retry_scheduled"
                     queue.retry_at = _utcnow() + timedelta(minutes=backoff_minutes)
@@ -377,8 +652,7 @@ def process_email(email_data: dict) -> Tuple[bool, str]:
                         if database_sender.health_status == "healthy":
                             database_sender.health_status = "warning"
                         elif database_sender.health_status == "warning":
-                            # Put on cooldown after multiple failures
-                            mark_sender_cooldown(database_sender.id, minutes=30)
+                            database_sender.cooldown_until = _utcnow() + timedelta(minutes=30)
 
                     # Update campaign
                     campaign = s.get(EmailCampaign, campaign_id)
@@ -481,6 +755,24 @@ def get_campaign_queue_status(campaign_id: int) -> dict:
             .scalar()
             or 0
         )
+        quota_deferred = (
+            s.query(func.count(EmailQueue.id))
+            .filter(
+                EmailQueue.campaign_id == campaign_id,
+                EmailQueue.status == "quota_deferred",
+            )
+            .scalar()
+            or 0
+        )
+        outcome_unknown = (
+            s.query(func.count(EmailQueue.id))
+            .filter(
+                EmailQueue.campaign_id == campaign_id,
+                EmailQueue.status == "outcome_unknown",
+            )
+            .scalar()
+            or 0
+        )
 
         return {
             "total": total,
@@ -490,4 +782,6 @@ def get_campaign_queue_status(campaign_id: int) -> dict:
             "failed": failed,
             "retry_scheduled": retry_scheduled,
             "cancelled": cancelled,
+            "quota_deferred": quota_deferred,
+            "outcome_unknown": outcome_unknown,
         }

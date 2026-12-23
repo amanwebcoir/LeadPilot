@@ -3,31 +3,12 @@ import io
 import json
 import os
 from pathlib import Path
-import secrets
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
-
-TESTING_AUTH_BYPASS_VALUE = (
-    os.getenv("LEADPILOT_TESTING_AUTH_BYPASS") or "false"
-).strip().lower()
-if TESTING_AUTH_BYPASS_VALUE not in {"true", "false"}:
-    raise RuntimeError("LEADPILOT_TESTING_AUTH_BYPASS must be true or false.")
-TESTING_AUTH_BYPASS = TESTING_AUTH_BYPASS_VALUE == "true"
-
-SESSION_SECRET = (os.getenv("LEADPILOT_SESSION_SECRET") or "").strip()
-if not SESSION_SECRET and TESTING_AUTH_BYPASS:
-    SESSION_SECRET = secrets.token_urlsafe(48)
-if len(SESSION_SECRET) < 32:
-    raise RuntimeError("LEADPILOT_SESSION_SECRET must be configured with at least 32 characters.")
-
-COOKIE_SECURE_VALUE = (os.getenv("LEADPILOT_SESSION_COOKIE_SECURE") or "true").strip().lower()
-if COOKIE_SECURE_VALUE not in {"true", "false"}:
-    raise RuntimeError("LEADPILOT_SESSION_COOKIE_SECURE must be true or false.")
-SESSION_COOKIE_SECURE = COOKIE_SECURE_VALUE == "true"
 
 # Validate encryption key early - before any credential operations
 from backend.security import validate_encryption_on_startup
@@ -50,12 +31,10 @@ from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from starlette.middleware.sessions import SessionMiddleware
 from sqlalchemy import func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 
 from backend.db import (
-    AppUser,
     Campaign,
     IntelligenceReport,
     Lead,
@@ -64,7 +43,6 @@ from backend.db import (
     Session,
     initialize_database,
 )
-from backend.auth import AuthMiddleware, verify_password
 from backend.runner import (
     AI_WORKERS,
     MAX_WORKERS,
@@ -89,32 +67,23 @@ from backend.services import (
 (BASE_DIR / "data").mkdir(exist_ok=True)
 
 app = FastAPI(title="LeadPilot In-house")
-app.add_middleware(
-    AuthMiddleware,
-    testing_auth_bypass_enabled=TESTING_AUTH_BYPASS,
-)
-app.add_middleware(
-    SessionMiddleware,
-    secret_key=SESSION_SECRET,
-    session_cookie="leadpilot_session",
-    max_age=12 * 60 * 60,
-    same_site="lax",
-    https_only=SESSION_COOKIE_SECURE,
-)
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
 NAV = [
-    ("/", "Overview"),
-    ("/campaigns", "Campaigns"),
-    ("/sources", "Google Maps"),
-    ("/leads", "Lead Database"),
-    ("/enrichment", "Enrichment"),
-    ("/intelligence", "Intelligence"),
+    ("/", "Dashboard"),
+    ("/sources", "Find Leads"),
+    ("/intelligence", "Lead Intelligence"),
     ("/outreach", "Outreach Studio"),
+    ("/inbox", "Unified Inbox"),
     ("/settings", "Settings"),
 ]
-TITLES = dict(NAV)
+TITLES = {
+    **dict(NAV),
+    "/campaigns": "Campaigns",
+    "/leads": "Lead Database",
+    "/enrichment": "Lead Intelligence",
+}
 VALID_STATUSES = {"NEW", "ANALYZED", "QUALIFIED", "CONTACTED", "WON", "LOST"}
 MODE_LABELS = {
     "enrich": "AI Enrichment",
@@ -148,7 +117,6 @@ def page(request: Request, name: str, title: str = "", **kw):
             "path": path,
             "title": resolved_title,
             "company": company,
-            "csrf_token": request.session.get("csrf_token", ""),
             "max_workers": MAX_WORKERS,
             "ai_workers": AI_WORKERS,
             "mode_labels": MODE_LABELS,
@@ -195,63 +163,6 @@ def get_latest_job_by_campaign(s):
         if j.campaign_id not in latest:
             latest[j.campaign_id] = j
     return latest
-
-
-def _safe_next_path(value: str) -> str:
-    parsed = urlsplit(value)
-    if value.startswith("/") and not value.startswith("//") and not parsed.scheme and not parsed.netloc:
-        return value
-    return "/"
-
-
-def _login_page(request: Request, error: str = "", next_path: str = "/"):
-    with db() as s:
-        setup_required = s.query(AppUser.id).first() is None
-
-    return templates.TemplateResponse(
-        request=request,
-        name="login.html",
-        context={
-            "csrf_token": request.session.get("csrf_token", ""),
-            "error": error,
-            "setup_required": setup_required,
-            "next_path": _safe_next_path(next_path),
-        },
-        status_code=401 if error else 200,
-    )
-
-
-@app.get("/login", response_class=HTMLResponse)
-def login_page(request: Request):
-    return _login_page(request, next_path=request.query_params.get("next", "/"))
-
-
-@app.post("/login", response_class=HTMLResponse)
-async def login(request: Request):
-    form = await request.form()
-    username = str(form.get("username") or "").strip().lower()
-    password = str(form.get("password") or "")
-    next_path = _safe_next_path(str(form.get("next") or "/"))
-
-    user_id = None
-    with db() as s:
-        user = s.query(AppUser).filter_by(username=username, is_active=True).first()
-        if user and verify_password(password, user.password_hash):
-            user_id = user.id
-
-    if user_id is None:
-        return _login_page(request, error="Invalid username or password.", next_path=next_path)
-
-    request.session.clear()
-    request.session["user_id"] = user_id
-    request.session["csrf_token"] = secrets.token_urlsafe(32)
-    return RedirectResponse(next_path, status_code=303)
-
-
-@app.post("/logout")
-def logout(request: Request):
-    request.session.clear()
-    return RedirectResponse("/login", status_code=303)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -439,23 +350,29 @@ def campaign_page(request: Request):
 
 
 @app.post("/campaigns")
-def create_campaign(name: str = Form(...), category: str = Form(""), location: str = Form("")):
+def create_campaign(
+    name: str = Form(...),
+    category: str = Form(""),
+    location: str = Form(""),
+    redirect_to: str = Form("/campaigns"),
+):
+    target = redirect_to if redirect_to in ("/campaigns", "/sources", "/outreach") else "/campaigns"
     name = name.strip()
     category = category.strip()
     location = location.strip()
     if not name:
-        return redirect_with("/campaigns", error="Campaign name is required.")
+        return redirect_with(target, error="Campaign name is required.")
     with db() as s:
         exists = s.scalar(select(Campaign).where(func.lower(Campaign.name) == name.lower()))
         if exists:
-            return redirect_with("/campaigns", error=f'Campaign "{name}" already exists.')
+            return redirect_with(target, error=f'Campaign "{name}" already exists.')
         try:
             s.add(Campaign(name=name, category=category, location=location))
             s.commit()
         except IntegrityError:
             s.rollback()
-            return redirect_with("/campaigns", error=f'Campaign "{name}" already exists.')
-    return redirect_with("/campaigns", msg=f'Campaign "{name}" created.')
+            return redirect_with(target, error=f'Campaign "{name}" already exists.')
+    return redirect_with(target, msg=f'Campaign "{name}" created.')
 
 
 @app.post("/campaigns/{cid}/run")
@@ -467,7 +384,7 @@ def run_single_campaign(cid: int, target_count: int = Form(20), query: str = For
         q = query.strip() or build_maps_query(camp.name, camp.category, camp.location)
     launched, skipped = launch_scrape_jobs([(cid, q, target_count)])
     if launched:
-        msg = f'Google Maps scrape started for "{camp.name}" (target {min(max(target_count, 1), 100)} leads).'
+        msg = f'Google Maps scrape started for "{camp.name}" (target {target_count} leads).'
         return redirect_with("/campaigns", msg=msg)
     return redirect_with("/campaigns", error="; ".join(skipped) or "Could not start campaign.")
 
@@ -517,9 +434,11 @@ async def scrape_multiple(request: Request):
         redirect_to = "/sources"
 
     try:
-        target_count = min(max(int(form.get("target_count") or 20), 1), 100)
+        target_count = int(form.get("target_count") or 20)
+        if target_count < 1:
+            return redirect_with(redirect_to, error="Lead target must be a positive integer.")
     except ValueError:
-        target_count = 20
+        return redirect_with(redirect_to, error="Lead target must be a positive integer.")
 
     campaign_ids: list[int] = []
     for raw in raw_ids:
@@ -767,17 +686,29 @@ def intelligence(request: Request, campaign_id: int = 0, report: int = 0):
         )
 
 
-@app.post("/intelligence/run")
-def run_intelligence(lead_id: int = Form(...), campaign_id: int = Form(0)):
+def _run_and_store_intelligence(lead_id: int) -> dict:
     with db() as s:
         x = s.get(Lead, lead_id)
         if not x:
-            return redirect_with("/intelligence", error="Lead not found.", campaign_id=campaign_id)
-        audit = audit_site(x.website, business_name=x.business_name, category=x.category)
+            return {"ok": False, "status_code": 404, "error": "Lead not found."}
+        website = x.website
+        business_name = x.business_name
+        category = x.category
+
+    audit = audit_site(website, business_name=business_name, category=category)
+    with db() as s:
+        x = s.get(Lead, lead_id)
+        if not x:
+            return {"ok": False, "status_code": 404, "error": "Lead not found."}
         x.pain_points = audit["report"]
         if not audit["ok"]:
             s.commit()
-            return redirect_with("/intelligence", error=f'Audit failed for "{x.business_name}": {audit["report"]}', campaign_id=campaign_id)
+            return {
+                "ok": False,
+                "status_code": 502,
+                "error": audit["report"],
+                "name": x.business_name,
+            }
 
         if audit.get("recommendations"):
             x.recommendations = audit["recommendations"]
@@ -788,13 +719,42 @@ def run_intelligence(lead_id: int = Form(...), campaign_id: int = Form(0)):
             x.status = "ANALYZED"
         save_intelligence_report(s, x.id, audit, x.score)
         s.commit()
-        name = x.business_name
-        lid = x.id
-        ai_err = audit.get("ai_error") or ""
+        return {
+            "ok": True,
+            "lead_id": x.id,
+            "name": x.business_name,
+            "score": x.score,
+            "ai_ok": bool(audit.get("ai_ok")),
+            "ai_error": audit.get("ai_error") or "",
+            "model_used": audit.get("model_used") or "",
+        }
 
-    if ai_err:
-        return redirect_with("/intelligence", msg=f'Website audit saved for "{name}", but AI note: {ai_err}', campaign_id=campaign_id, report=lid)
-    return redirect_with("/intelligence", msg=f'Full AI report saved for "{name}".', campaign_id=campaign_id, report=lid)
+
+@app.post("/intelligence/run")
+def run_intelligence(lead_id: int = Form(...), campaign_id: int = Form(0)):
+    result = _run_and_store_intelligence(lead_id)
+    if not result["ok"]:
+        return redirect_with(
+            "/intelligence",
+            error=f'Audit failed for "{result.get("name", "lead")}": {result["error"]}',
+            campaign_id=campaign_id,
+        )
+    if result["ai_error"]:
+        message = f'Website audit saved for "{result["name"]}", but AI note: {result["ai_error"]}'
+    else:
+        message = f'Full AI report saved for "{result["name"]}".'
+    return redirect_with(
+        "/intelligence",
+        msg=message,
+        campaign_id=campaign_id,
+        report=result["lead_id"],
+    )
+
+@app.post("/api/intelligence/lead/{lead_id}/run", response_class=JSONResponse)
+def api_run_intelligence(lead_id: int):
+    result = _run_and_store_intelligence(lead_id)
+    status_code = result.pop("status_code", 200 if result["ok"] else 502)
+    return JSONResponse(result, status_code=status_code)
 
 
 @app.get("/outreach", response_class=HTMLResponse)
@@ -960,12 +920,7 @@ def api_outreach_send(campaign_id: int):
     from backend.email_outreach import send_queued_campaign_emails
     
     stats = send_queued_campaign_emails(campaign_id)
-    return {
-        "success": True,
-        "sent": stats["sent"],
-        "failed": stats["failed"],
-        "errors": stats["errors"][:10],  # First 10 errors
-    }
+    return JSONResponse(stats, status_code=200 if stats["success"] else 409)
 
 
 @app.get("/api/outreach/campaign/{campaign_id}/stats", response_class=JSONResponse)
@@ -1000,6 +955,7 @@ def api_outreach_logs(campaign_id: int, limit: int = 50):
             "logs": [
                 {
                     "id": log.id,
+                    "queue_id": log.queue_id,
                     "recipient": log.recipient,
                     "subject": log.subject[:50] if log.subject else "—",
                     "status": log.status,
@@ -1007,6 +963,38 @@ def api_outreach_logs(campaign_id: int, limit: int = 50):
                     "error": log.error_message,
                 }
                 for log in logs
+            ]
+        }
+
+
+@app.get("/api/outreach/campaign/{campaign_id}/queue-items", response_class=JSONResponse)
+def api_outreach_queue_items(campaign_id: int, limit: int = 50):
+    from backend.email_models import EmailQueue
+    from backend.email_outreach import get_outreach_email_campaign_id
+
+    email_campaign_id = get_outreach_email_campaign_id(campaign_id)
+    if not email_campaign_id:
+        return {"items": []}
+    with db() as s:
+        items = (
+            s.query(EmailQueue)
+            .filter(
+                EmailQueue.campaign_id == email_campaign_id,
+                EmailQueue.status.in_(["failed", "outcome_unknown"]),
+            )
+            .order_by(EmailQueue.id.desc())
+            .limit(min(max(limit, 1), 100))
+            .all()
+        )
+        return {
+            "items": [
+                {
+                    "id": item.id,
+                    "recipient": item.recipient_email,
+                    "status": item.status,
+                    "attempt_count": item.attempt_count,
+                }
+                for item in items
             ]
         }
 
@@ -1020,6 +1008,7 @@ def settings(request: Request):
         get_recent_ai_logs,
     )
     from backend.security import _encryption_validated, _validation_error
+    from backend.email_sender import get_smtp_quota_pauses
 
     db_ok = False
     db_error = ""
@@ -1059,6 +1048,7 @@ def settings(request: Request):
         env_ai_providers=env_ai_providers,
         ai_stats=ai_stats,
         recent_ai_logs=recent_ai_logs,
+        smtp_quota_pauses=get_smtp_quota_pauses(),
     )
 
 
@@ -1737,6 +1727,53 @@ def api_email_queue_status(campaign_id: int = 0):
     return status
 
 
+@app.get("/api/email/quota-pauses", response_class=JSONResponse)
+def api_email_quota_pauses():
+    from backend.email_sender import get_smtp_quota_pauses
+
+    return {"pauses": get_smtp_quota_pauses()}
+
+
+@app.post("/api/email/quota-pauses/{pause_id}/resume", response_class=JSONResponse)
+def resume_email_quota_pause(pause_id: int):
+    from backend.email_sender import resume_smtp_quota_pause
+
+    success, message = resume_smtp_quota_pause(pause_id)
+    if not success:
+        return JSONResponse({"ok": False, "error": message}, status_code=400)
+    return {"ok": True, "message": message}
+
+
+@app.post("/api/email/queue/{queue_id}/retry", response_class=JSONResponse)
+def retry_email_queue_item(queue_id: int):
+    from backend.email_runner import retry_failed_email
+
+    success, message = retry_failed_email(queue_id)
+    if not success:
+        return JSONResponse({"ok": False, "error": message}, status_code=400)
+    return {"ok": True, "message": message}
+
+
+@app.post("/api/email/queue/{queue_id}/resolve-unknown", response_class=JSONResponse)
+def resolve_unknown_email_queue_item(queue_id: int, action: str = Form(...)):
+    from backend.email_runner import resolve_ambiguous_email
+
+    success, message = resolve_ambiguous_email(queue_id, action)
+    if not success:
+        return JSONResponse({"ok": False, "error": message}, status_code=400)
+    return {"ok": True, "message": message}
+
+
+@app.get("/api/email/queue/stats", response_class=JSONResponse)
+def api_email_send_stats(campaign_id: int = 0):
+    from backend.email_runner import get_email_send_stats
+
+    stats = get_email_send_stats(campaign_id or None)
+    if "error" in stats:
+        return JSONResponse(stats, status_code=500)
+    return stats
+
+
 @app.post("/api/email/queue/process", response_class=JSONResponse)
 def process_email_queue():
     from backend.email_queue import get_pending_emails, process_email
@@ -1785,6 +1822,157 @@ async def suppress_email_address(request: Request):
 
 
 # ---------------------------------------------------------------------------
+# Reply Tracking, Follow-ups & Workflow Checkpoints APIs
+# ---------------------------------------------------------------------------
+
+@app.get("/inbox", response_class=HTMLResponse)
+def unified_inbox_page(request: Request):
+    from backend.services_tracking.unified_inbox import SPAM_VISIBILITY_NOTE, list_accounts_summary
+
+    return page(
+        request,
+        "inbox.html",
+        title="Unified Inbox",
+        accounts=list_accounts_summary(),
+        spam_visibility_note=SPAM_VISIBILITY_NOTE,
+    )
+
+
+@app.get("/api/inbox/accounts", response_class=JSONResponse)
+def api_inbox_accounts():
+    from backend.services_tracking.unified_inbox import list_accounts_summary
+
+    return {"accounts": list_accounts_summary()}
+
+
+@app.get("/api/inbox/messages", response_class=JSONResponse)
+def api_inbox_messages(folder: str = "all", account_id: int = 0, q: str = "", limit: int = 50, offset: int = 0):
+    from backend.services_tracking.unified_inbox import list_inbox_messages
+
+    return list_inbox_messages(
+        folder=folder,
+        account_id=account_id or None,
+        q=q,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.get("/api/inbox/threads/{thread_id}", response_class=JSONResponse)
+def api_inbox_thread(thread_id: int):
+    from backend.services_tracking.unified_inbox import get_thread_conversation
+
+    data = get_thread_conversation(thread_id)
+    if not data:
+        return JSONResponse({"error": "Thread not found"}, status_code=404)
+    return data
+
+
+@app.post("/api/inbox/events", response_class=JSONResponse)
+async def api_inbox_record_event(request: Request):
+    from backend.services_tracking.unified_inbox import record_delivery_event
+
+    payload = await request.json()
+    return record_delivery_event(
+        message_id=str(payload.get("message_id") or ""),
+        event_type=str(payload.get("event_type") or "unknown"),
+        provider=str(payload.get("provider") or "smtp"),
+        detail=str(payload.get("detail") or ""),
+    )
+
+
+@app.post("/api/inbox/followups/{followup_id}/approve", response_class=JSONResponse)
+def api_inbox_approve_followup(followup_id: int):
+    from backend.services_tracking.unified_inbox import approve_followup
+
+    ok, msg = approve_followup(followup_id)
+    return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
+
+
+@app.get("/api/inbox/status", response_class=JSONResponse)
+def api_inbox_status():
+    from backend.services_tracking.reply_tracker import get_inbox_status
+
+    return get_inbox_status()
+
+
+@app.get("/api/replies", response_class=JSONResponse)
+def api_list_replies(limit: int = 50):
+    from backend.automation_models import EmailReply
+
+    with db() as s:
+        rows = s.scalars(
+            select(EmailReply).order_by(EmailReply.created_at.desc()).limit(max(1, min(limit, 200)))
+        ).all()
+        return {
+            "replies": [
+                {
+                    "id": r.id,
+                    "lead_id": r.lead_id,
+                    "campaign_id": r.campaign_id,
+                    "sender_email": r.sender_email,
+                    "subject": r.subject,
+                    "classification": r.classification,
+                    "confidence": r.confidence,
+                    "summary": r.summary,
+                    "recommended_action": r.recommended_action,
+                    "received_at": r.received_at.isoformat() if r.received_at else None,
+                }
+                for r in rows
+            ]
+        }
+
+
+@app.get("/api/followups", response_class=JSONResponse)
+def api_list_followups(limit: int = 50):
+    from backend.automation_models import FollowUpSchedule
+
+    with db() as s:
+        rows = s.scalars(
+            select(FollowUpSchedule).order_by(FollowUpSchedule.scheduled_for.asc()).limit(max(1, min(limit, 200)))
+        ).all()
+        return {
+            "followups": [
+                {
+                    "id": f.id,
+                    "lead_id": f.lead_id,
+                    "campaign_id": f.campaign_id,
+                    "sequence_number": f.sequence_number,
+                    "max_followups": f.max_followups,
+                    "status": f.status,
+                    "reason": f.reason,
+                    "cancelled_reason": f.cancelled_reason,
+                    "scheduled_for": f.scheduled_for.isoformat() if f.scheduled_for else None,
+                }
+                for f in rows
+            ]
+        }
+
+
+@app.get("/api/workflows/checkpoints", response_class=JSONResponse)
+def api_workflow_checkpoints(limit: int = 50):
+    from backend.automation_models import WorkflowCheckpoint
+
+    with db() as s:
+        rows = s.scalars(
+            select(WorkflowCheckpoint).order_by(WorkflowCheckpoint.updated_at.desc()).limit(max(1, min(limit, 200)))
+        ).all()
+        return {
+            "checkpoints": [
+                {
+                    "thread_id": c.thread_id,
+                    "lead_id": c.lead_id,
+                    "campaign_id": c.campaign_id,
+                    "current_node": c.current_node,
+                    "status": c.status,
+                    "updated_at": c.updated_at.isoformat() if c.updated_at else None,
+                }
+                for c in rows
+            ]
+        }
+
+
+# ---------------------------------------------------------------------------
 # Email Runner Lifecycle
 # ---------------------------------------------------------------------------
 
@@ -1803,6 +1991,9 @@ async def startup_email_worker():
     logger = _logging.getLogger(__name__)
     logger.info("Starting email worker on application startup")
     start_email_worker()
+    from backend.services_tracking.background_scheduler import start_tracking_workers
+
+    start_tracking_workers()
 
 
 @app.on_event("shutdown")
@@ -1814,3 +2005,6 @@ async def shutdown_email_worker():
     logger = _logging.getLogger(__name__)
     logger.info("Stopping email worker on application shutdown")
     stop_email_worker()
+    from backend.services_tracking.background_scheduler import stop_tracking_workers
+
+    stop_tracking_workers()
