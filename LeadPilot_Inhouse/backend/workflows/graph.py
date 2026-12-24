@@ -7,8 +7,8 @@ Stages:
   -> approval -> email_sending -> reply_tracking -> response_classification
   -> followup_scheduling
 
-Uses LangGraph's `StateGraph` when installed, and executes the exact same
-conditional routing and SQLite checkpointing deterministically otherwise.
+Runs the existing checkpointed workflow deterministically with pluggable nodes.
+Groq AI nodes are provided through `build_groq_workflow_handlers`.
 """
 
 from __future__ import annotations
@@ -40,6 +40,136 @@ WORKFLOW_NODES = [
     "response_classification",
     "followup_scheduling",
 ]
+
+
+def build_groq_workflow_handlers(
+    invoker: Callable[[str, str], tuple[bool, str]] | None = None,
+) -> dict[str, Callable[[LeadWorkflowState], LeadWorkflowState]]:
+    """Build opt-in Groq AI handlers for the existing LangGraph-compatible runner."""
+    from backend.ai.groq_client import (
+        analyze_lead_intelligence,
+        classify_reply,
+        generate_email_draft_structured,
+        generate_followup_copy,
+    )
+    from backend.services_tracking.contact_safety import (
+        contact_suppression_reason,
+        is_do_not_contact_status,
+    )
+
+    def format_items(value: list[str] | str | None) -> str:
+        if isinstance(value, list):
+            return "\n".join(str(item) for item in value)
+        return str(value or "")
+
+    def intelligence_handler(state: LeadWorkflowState) -> LeadWorkflowState:
+        ok, result, error = analyze_lead_intelligence(
+            business_name=state.get("business_name", ""),
+            category=state.get("category", ""),
+            website=state.get("website", ""),
+            facts=state.get("verified_facts", ""),
+            invoker=invoker,
+        )
+        if not ok or result is None:
+            state["intelligence_ready"] = False
+            state.setdefault("errors", []).append(f"intelligence_audit: {error}")
+            return state
+        state["intelligence_ready"] = True
+        state["intelligence_summary"] = result.business_summary
+        state["industry"] = result.industry
+        state["intelligence_confidence"] = result.confidence_score
+        state["pain_points"] = result.pain_points
+        state["recommendations"] = result.recommendations
+        return state
+
+    def email_handler(state: LeadWorkflowState) -> LeadWorkflowState:
+        ok, result, error = generate_email_draft_structured(
+            business_name=state.get("business_name", ""),
+            category=state.get("category", ""),
+            website=state.get("website", ""),
+            pain_points=format_items(state.get("pain_points", "")),
+            recommendations=format_items(state.get("recommendations", "")),
+            invoker=invoker,
+        )
+        if not ok or result is None:
+            state["email_generated"] = False
+            state.setdefault("errors", []).append(f"email_generation: {error}")
+            return state
+        email_body = result.body.strip()
+        call_to_action = result.call_to_action.strip()
+        if call_to_action and call_to_action.casefold() not in email_body.casefold():
+            email_body = f"{email_body}\n\n{call_to_action}"
+        state["email_subject"] = result.subject
+        state["email_body"] = email_body
+        state["email_generated"] = True
+        return state
+
+    def reply_handler(state: LeadWorkflowState) -> LeadWorkflowState:
+        ok, result, error = classify_reply(
+            subject=state.get("reply_subject", ""),
+            sender_email=state.get("reply_sender_email", ""),
+            body=state.get("reply_body", ""),
+            invoker=invoker,
+        )
+        if not ok or result is None:
+            state.setdefault("errors", []).append(f"response_classification: {error}")
+            state["reply_category"] = "Unclear"
+            return state
+        state["reply_category"] = result.category
+        reason = contact_suppression_reason(result.category, state.get("reply_body", ""))
+        if reason == "unsubscribe":
+            state["unsubscribed"] = True
+        elif reason:
+            state["do_not_contact"] = True
+            state["rejected"] = True
+        return state
+
+    def followup_handler(state: LeadWorkflowState) -> LeadWorkflowState:
+        if (
+            state.get("unsubscribed", False)
+            or state.get("hard_bounce", False)
+            or state.get("do_not_contact", False)
+            or state.get("rejected", False)
+            or is_do_not_contact_status(state.get("lead_status", ""))
+        ):
+            state["followup_scheduled"] = False
+            state.setdefault("notes", []).append(
+                "Contact suppression prevents follow-up generation."
+            )
+            return state
+        ok, result, error = generate_followup_copy(
+            business_name=state.get("business_name", ""),
+            previous_subject=state.get("email_subject", ""),
+            sequence_number=int(state.get("followup_sequence_number") or 1),
+            delay_days=int(state.get("followup_delay_days") or 3),
+            invoker=invoker,
+            conversation_history=state.get("conversation_history", ""),
+        )
+        if not ok or result is None:
+            state["followup_scheduled"] = False
+            state.setdefault("errors", []).append(f"followup_scheduling: {error}")
+            return state
+        if result.should_send and not result.body.strip():
+            state["followup_scheduled"] = False
+            state.setdefault("errors", []).append(
+                "followup_scheduling: Groq returned an empty follow-up body."
+            )
+            return state
+        state["followup_scheduled"] = result.should_send
+        state["followup_subject"] = result.subject
+        state["followup_body"] = result.body
+        if not result.should_send:
+            state.setdefault("notes", []).append(
+                result.reason or "Groq recommended not sending a follow-up."
+            )
+        return state
+
+    return {
+        "intelligence_audit": intelligence_handler,
+        "email_generation": email_handler,
+        "response_classification": reply_handler,
+        "followup_scheduling": followup_handler,
+    }
 
 
 def _default_clean_node(state: LeadWorkflowState) -> LeadWorkflowState:
@@ -126,6 +256,10 @@ def run_lead_workflow(
     if "intelligence_audit" in handlers:
         state = handlers["intelligence_audit"](state)
     _checkpoint("intelligence_audit")
+    if state.get("intelligence_ready") is False:
+        state["notes"].append("Intelligence failed; subsequent AI steps were skipped.")
+        _checkpoint("intelligence_audit", status="failed")
+        return state
 
     # 6. Lead Qualification
     qual_fn = handlers.get("lead_qualification", _default_qualification_node)
@@ -152,6 +286,10 @@ def run_lead_workflow(
     if next_after_approval == "pause_quota":
         state["notes"].append("Sender paused due to SMTP quota limit.")
         _checkpoint("approval", status="paused")
+        return state
+    if next_after_approval == "skip_email":
+        state["notes"].append("Email generation failed; sending was skipped.")
+        _checkpoint("email_generation", status="skipped")
         return state
     _checkpoint("approval")
 

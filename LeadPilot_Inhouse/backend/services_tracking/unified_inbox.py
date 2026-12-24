@@ -29,6 +29,7 @@ from backend.automation_models import (
 from backend.db import Lead, Session
 from backend.email_models import EmailSender, EmailSuppression
 from backend.services_tracking.followup_service import cancel_followups_for_lead
+from backend.services_tracking.contact_safety import suppress_contact_if_needed
 
 VALID_DELIVERY_STATUSES = frozenset({
     "smtp_accepted",
@@ -257,6 +258,7 @@ def record_inbound_reply_message(
                     received_at=now,
                 )
             )
+        suppress_contact_if_needed(s, clean_sender, classification, body)
         s.commit()
         created_id = msg.id
         matched_lead_id = lead.id if lead else None

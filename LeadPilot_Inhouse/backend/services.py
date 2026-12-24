@@ -736,33 +736,31 @@ def audit_site(url: str, business_name: str = "", category: str = "") -> dict:
         if missing_alt == 0 and len(imgs) > 0:
             score_base += 5
 
-        prompt = (
-            f"Business: {business_name or target}\n"
-            f"Category: {category or 'Local business'}\n"
-            f"Website: {r.url}\n\n"
-            f"Website Audit Checks:\n{facts}\n\n"
-            "Return ONLY valid JSON with these exact keys (values may be concise strings or arrays of short bullets):\n"
-            "{\n"
-            '  "insights": "Concise executive summary of digital presence & priority opportunity",\n'
-            '  "pain_points": ["specific issue 1", "specific issue 2"],\n'
-            '  "recommendations": ["top service 1 and why", "top service 2 and why", "top service 3 and why"],\n'
-            '  "outreach_suggestions": "Practical outreach angle, best hook, and suggested next step"\n'
-            "}"
-        )
-        ai_ok, ai_text, actual_model_used = _ai_for_task_with_model(
-            prompt,
-            system="You are a practical B2B growth analyst. Output valid JSON only, no markdown fences, no fake claims.",
-            task_type="website_audit",
+        from backend.ai.groq_client import analyze_lead_intelligence, get_groq_model_name
+
+        ai_ok, intelligence, ai_text = analyze_lead_intelligence(
+            business_name=business_name or target,
+            category=category or "Local business",
+            website=r.url,
+            facts=facts,
         )
 
-        if ai_ok:
-            parsed = _parse_structured_report(ai_text)
+        if ai_ok and intelligence is not None:
+            parsed = {
+                "insights": intelligence.business_summary,
+                "pain_points": "\n".join(f"- {item}" for item in intelligence.pain_points),
+                "recommendations": "\n".join(
+                    f"- {item}" for item in intelligence.recommendations
+                ),
+                "outreach_suggestions": intelligence.outreach_angle,
+            }
             pain_block = f"{facts}\n\n{parsed['pain_points']}".strip() if parsed["pain_points"] else facts
-            raw_report = f"{facts}\n\nAI INSIGHTS\n{parsed['insights'] or ai_text}"
+            raw_report = f"{facts}\n\nAI INSIGHTS\n{parsed['insights']}"
             if parsed["pain_points"]:
                 raw_report += f"\n\nPAIN POINTS\n{parsed['pain_points']}"
             if parsed["outreach_suggestions"]:
                 raw_report += f"\n\nOUTREACH SUGGESTIONS\n{parsed['outreach_suggestions']}"
+            actual_model_used = f"groq/{get_groq_model_name()}"
         else:
             parsed = {
                 "insights": "",
@@ -772,6 +770,7 @@ def audit_site(url: str, business_name: str = "", category: str = "") -> dict:
             }
             pain_block = facts
             raw_report = f"{facts}\n\nAI INSIGHTS\n{ai_text}"
+            actual_model_used = ""
 
         return {
             "ok": True,
@@ -810,19 +809,19 @@ def generate_outreach_email(
     recommendations: str = "",
 ) -> tuple[bool, str, str]:
     """Generate a personalized cold email draft via AI. Returns (ok, subject_or_error, body)."""
-    ok, result = _ai_for_task(
-        "Create a personalized B2B cold email for this prospect. "
-        "Return exactly: SUBJECT: ... then BODY: ...\n"
-        f"Business: {business_name}\n"
-        f"Category: {category}\n"
-        f"Website: {website}\n"
-        f"Pain points: {(pain_points or '')[:4000]}\n"
-        f"Recommended services: {(recommendations or '')[:2000]}\n"
-        "Keep it concise, natural, specific, no fake claims.",
-        system="You are a skilled B2B outreach copywriter. Write persuasive, specific, natural cold emails.",
-        task_type="outreach_email",
+    from backend.ai.groq_client import generate_email_draft_structured
+
+    ok, draft, error = generate_email_draft_structured(
+        business_name=business_name,
+        category=category,
+        website=website,
+        pain_points=pain_points,
+        recommendations=recommendations,
     )
-    if not ok:
-        return False, result, ""
-    subject, body = parse_email_draft(result)
-    return True, subject or f"Quick idea for {business_name}", body
+    if not ok or draft is None:
+        return False, error or "Groq did not return a valid email draft.", ""
+    body = draft.body.strip()
+    call_to_action = draft.call_to_action.strip()
+    if call_to_action and call_to_action.casefold() not in body.casefold():
+        body = f"{body}\n\n{call_to_action}"
+    return True, draft.subject or f"Quick idea for {business_name}", body

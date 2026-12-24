@@ -9,13 +9,14 @@ Handles:
 - Round-robin sender selection
 """
 
+import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Tuple
 
 from sqlalchemy import and_, func, or_, select, update
 
-from backend.db import Session
+from backend.db import Lead, Session
 from backend.email_models import (
     EmailQueue,
     EmailLog,
@@ -31,8 +32,10 @@ from backend.email_sender import (
     record_smtp_quota_pause,
 )
 from backend.email_service import _utcnow
+from backend.services_tracking.contact_safety import is_do_not_contact_status
 
 _PROCESSING_LOCK_TIMEOUT = timedelta(minutes=15)
+logger = logging.getLogger(__name__)
 
 
 def _claimable_filter(
@@ -361,8 +364,16 @@ def get_pending_campaign_emails(campaign_id: int, batch_size: int = 20) -> list[
 
 def is_suppressed(email: str) -> bool:
     """Check if email is on suppression list."""
+    normalized_email = (email or "").strip().casefold()
+    if not normalized_email:
+        return False
     with Session() as s:
-        return s.query(EmailSuppression).filter_by(email=email).first() is not None
+        return (
+            s.query(EmailSuppression)
+            .filter(func.lower(func.trim(EmailSuppression.email)) == normalized_email)
+            .first()
+            is not None
+        )
 
 
 def process_email(email_data: dict) -> Tuple[bool, str]:
@@ -414,7 +425,18 @@ def process_email(email_data: dict) -> Tuple[bool, str]:
         return False, "SMTP queue paused after a provider daily-quota response."
 
     # Check suppression
-    if is_suppressed(recipient_email):
+    with Session() as s:
+        lead = s.get(Lead, lead_id)
+        lead_status_suppresses = bool(
+            lead and is_do_not_contact_status(lead.status)
+        )
+    email_is_suppressed = is_suppressed(recipient_email)
+    if email_is_suppressed or lead_status_suppresses:
+        suppression_message = (
+            "Lead status suppresses outreach."
+            if lead_status_suppresses and not email_is_suppressed
+            else "Email on suppression list"
+        )
         with Session() as s:
             queue = s.get(EmailQueue, email_id)
             if _owns_claim(queue, claim_token):
@@ -433,11 +455,11 @@ def process_email(email_data: dict) -> Tuple[bool, str]:
                         subject=subject,
                         status="cancelled",
                         attempt=attempt_count + 1,
-                        error_message="Email on suppression list",
+                        error_message=suppression_message,
                     )
                 )
                 s.commit()
-        return False, "Email on suppression list"
+        return False, suppression_message
 
     # Select sender via round-robin
     sender, err = get_next_eligible_sender()
@@ -592,17 +614,31 @@ def process_email(email_data: dict) -> Tuple[bool, str]:
                     "manual review is required before retrying."
                 )
 
-            # Check if this is a PERMANENT failure (credential issue)
-            # Credential failures contain specific error keywords
-            is_permanent_failure = any([
+            is_recipient_rejection = "smtp recipient rejected" in response.lower()
+            is_permanent_failure = is_recipient_rejection or any([
                 "decryption failed" in response.lower(),
                 "corrupted or unrecoverable" in response.lower(),
                 "password decryption failed" in response.lower(),
                 "invalid credentials" in response.lower(),
                 "smtp authentication failed" in response.lower(),
                 "smtp permanent rejection" in response.lower(),
-                "smtp recipient rejected" in response.lower(),
             ])
+            if is_recipient_rejection:
+                normalized_recipient = recipient_email.strip().casefold()
+                if normalized_recipient:
+                    existing_suppression = s.scalar(
+                        select(EmailSuppression.id).where(
+                            func.lower(func.trim(EmailSuppression.email))
+                            == normalized_recipient
+                        )
+                    )
+                    if existing_suppression is None:
+                        s.add(
+                            EmailSuppression(
+                                email=normalized_recipient,
+                                reason="smtp_recipient_rejection",
+                            )
+                        )
 
             # Update sender failure count
             database_sender = None
@@ -616,9 +652,16 @@ def process_email(email_data: dict) -> Tuple[bool, str]:
             if is_permanent_failure:
                 # PERMANENT FAILURE: Don't retry, mark as permanently failed
                 queue.status = "failed"
-                log_entry.error_message = (
-                    response[:500] + "\n[PERMANENT FAILURE - Credentials need reconfiguration]"
-                )
+                if is_recipient_rejection:
+                    log_entry.error_message = (
+                        response[:500]
+                        + "\n[PERMANENT RECIPIENT REJECTION - recipient suppressed]"
+                    )
+                else:
+                    log_entry.error_message = (
+                        response[:500]
+                        + "\n[PERMANENT FAILURE - Credentials need reconfiguration]"
+                    )
                 
                 # Update campaign failed count
                 campaign = s.get(EmailCampaign, campaign_id)
@@ -632,6 +675,11 @@ def process_email(email_data: dict) -> Tuple[bool, str]:
                 s.add(log_entry)
                 s.commit()
                 
+                if is_recipient_rejection:
+                    return False, (
+                        f"Permanent SMTP recipient rejection (attempt {queue.attempt_count}); "
+                        "recipient suppressed."
+                    )
                 return False, (
                     f"Permanent credential failure (attempt {queue.attempt_count}): {response[:100]}. "
                     "SMTP credentials must be reconfigured."
@@ -673,13 +721,17 @@ def suppress_email(email: str, reason: str = "bounce") -> Tuple[bool, str]:
         (success, error message)
     """
     try:
+        normalized_email = (email or "").strip().casefold()
+        if not normalized_email:
+            return False, "An email address is required for suppression."
         with Session() as s:
-            # Check if already suppressed
-            existing = s.query(EmailSuppression).filter_by(email=email).first()
+            existing = s.query(EmailSuppression).filter(
+                func.lower(func.trim(EmailSuppression.email)) == normalized_email
+            ).first()
             if existing:
                 return True, "Already suppressed"
 
-            suppression = EmailSuppression(email=email, reason=reason)
+            suppression = EmailSuppression(email=normalized_email, reason=reason)
             s.add(suppression)
             s.commit()
             return True, ""

@@ -18,6 +18,7 @@ from sqlalchemy import func, select
 from backend.ai.groq_client import classify_reply
 from backend.automation_models import EmailReply, InboxSyncState
 from backend.db import Lead, Session
+from backend.services_tracking.contact_safety import suppress_contact_if_needed
 from backend.services_tracking.followup_service import cancel_followups_for_lead
 
 
@@ -127,6 +128,7 @@ def record_incoming_reply(
             received_at=received_at or _utcnow(),
         )
         s.add(reply)
+        suppress_contact_if_needed(s, clean_sender, classification, body_snippet)
         s.flush()
         reply_id = reply.id
         matched_lead_id = lead.id if lead else None

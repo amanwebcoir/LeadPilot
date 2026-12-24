@@ -1,9 +1,9 @@
 import uuid
-from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
 from app import app
+from backend.ai.output_schemas import LeadIntelligenceOutput
 from backend.db import Campaign, Lead, Session
 from backend.services import audit_site
 
@@ -22,16 +22,21 @@ def test_website_audit_reports_the_model_that_succeeded(monkeypatch):
             return None
 
     monkeypatch.setattr("backend.services._safe_get", lambda url: MockPage())
-    monkeypatch.setattr("backend.ai_provider._get_fallback_chain", lambda task: [{}])
     monkeypatch.setattr(
-        "backend.ai_provider.execute_ai_request",
-        lambda **kwargs: SimpleNamespace(
-            success=True,
-            content='{"insights":"Useful","pain_points":[],"recommendations":[],"outreach_suggestions":""}',
-            error_message="",
-            provider="groq",
-            model_id="fallback-model",
+        "backend.ai.groq_client.analyze_lead_intelligence",
+        lambda **kwargs: (
+            True,
+            LeadIntelligenceOutput(
+                business_summary="Useful",
+                pain_points=["Missing meta description"],
+                recommendations=["Digital Marketing, supported by missing meta description"],
+            ),
+            "",
         ),
+    )
+    monkeypatch.setattr(
+        "backend.ai.groq_client.get_groq_model_name",
+        lambda: "fallback-model",
     )
 
     result = audit_site("https://public.example/")

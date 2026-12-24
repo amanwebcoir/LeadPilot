@@ -85,6 +85,7 @@ def test_scrape_recovery_preserves_completed_leads_and_dedupes_replayed_pages(
     recovery_records, monkeypatch
 ):
     scrape_id = recovery_records["scrape"]
+    suffix = _campaign_suffix(recovery_records)
     with Session() as session:
         scrape = session.get(ScrapeJob, scrape_id)
         scrape.status = "queued"
@@ -96,11 +97,12 @@ def test_scrape_recovery_preserves_completed_leads_and_dedupes_replayed_pages(
         on_page(
             [
                 {
-                    "place_id": f"place-existing-{_campaign_suffix(recovery_records)}",
-                    "business_name": f"Existing Lead {_campaign_suffix(recovery_records)}",
+                    "place_id": f"place-existing-{suffix}",
+                    "business_name": f"Existing Lead {suffix}",
                     "address": "Main Street",
                     "category": "Test",
                     "phone": "",
+                    "email": f"replayed-{suffix}@audit.test",
                     "website": "",
                     "rating": 0.0,
                     "reviews": 0,
@@ -111,6 +113,7 @@ def test_scrape_recovery_preserves_completed_leads_and_dedupes_replayed_pages(
                     "address": "New Street",
                     "category": "Test",
                     "phone": "",
+                    "email": f"recovered-{suffix}@audit.test",
                     "website": "",
                     "rating": 0.0,
                     "reviews": 0,
@@ -126,7 +129,7 @@ def test_scrape_recovery_preserves_completed_leads_and_dedupes_replayed_pages(
         leads = session.query(Lead).filter_by(campaign_id=recovery_records["campaign"]).all()
         assert scrape.status == "completed"
         assert scrape.saved_count == 2
-        assert scrape.skipped_count == 0
+        assert scrape.skipped_count == 1
         assert len(leads) == 3
         assert sum(lead.place_id == "recovery-new-place" for lead in leads) == 1
 

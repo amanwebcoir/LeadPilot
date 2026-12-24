@@ -22,6 +22,8 @@ def route_after_qualification(state: LeadWorkflowState) -> str:
 
 
 def route_after_approval(state: LeadWorkflowState) -> str:
+    if state.get("email_generated") is False:
+        return "skip_email"
     if state.get("approval_status") != "approved":
         return "wait_approval"
     if state.get("smtp_quota_paused", False):
@@ -30,7 +32,11 @@ def route_after_approval(state: LeadWorkflowState) -> str:
 
 
 def route_after_reply_check(state: LeadWorkflowState) -> str:
-    if state.get("unsubscribed", False):
+    if (
+        state.get("unsubscribed", False)
+        or state.get("do_not_contact", False)
+        or state.get("rejected", False)
+    ):
         return "suppress_unsubscribe"
     if state.get("hard_bounce", False):
         return "suppress_bounce"

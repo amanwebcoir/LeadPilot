@@ -1,6 +1,9 @@
 {% extends 'base.html' %}
+{% block head %}
+<link rel="stylesheet" href="/static/inbox.css">
+{% endblock %}
 {% block content %}
-<section class="panel">
+<section class="panel inbox-panel">
   <div class="panelhead">
     <div>
       <h3>Unified Inbox</h3>
@@ -9,19 +12,21 @@
     <span class="pill">{{ accounts|length }} account{{ 's' if accounts|length != 1 else '' }}</span>
   </div>
 
-  <div class="alert" style="margin-bottom:16px">
+  <div class="alert inbox-notice">
     <strong>Spam &amp; Reputation Note:</strong> {{ spam_visibility_note }}
   </div>
 
-  <div style="display:grid;grid-template-columns:220px 1fr;gap:16px">
-    <aside style="border:1px solid #e2e8f0;border-radius:8px;padding:12px;background:#f8fafc">
-      <div style="font-size:11px;font-weight:700;color:#64748b;margin-bottom:8px">FOLDERS</div>
+  <div class="inbox-layout">
+    <aside class="inbox-sidebar">
+      <div class="inbox-label">Folders</div>
+      <nav class="inbox-folders" aria-label="Inbox folders">
       {% for key, label in [('all','All Inboxes'),('inbox','Inbox'),('sent','Sent'),('replies','Replies'),('unread','Unread'),('bounced','Bounced'),('followups','Follow-ups')] %}
-      <button type="button" class="smallbtn secondary folder-btn" data-folder="{{ key }}" style="width:100%;text-align:left;margin-bottom:6px">{{ label }}</button>
+      <button type="button" class="folder-btn {{ 'active' if key == 'all' else '' }}" data-folder="{{ key }}" aria-pressed="{{ 'true' if key == 'all' else 'false' }}">{{ label }}</button>
       {% endfor %}
+      </nav>
 
-      <div style="font-size:11px;font-weight:700;color:#64748b;margin:14px 0 8px">ACCOUNTS</div>
-      <select id="account-filter" onchange="loadInbox()" style="width:100%">
+      <label class="inbox-label inbox-account-label" for="account-filter">Accounts</label>
+      <select id="account-filter" onchange="loadInbox()">
         <option value="">All Accounts</option>
         {% for a in accounts %}
         <option value="{{ a.id }}">{{ a.sender_email }} ({{ a.unread_count }} unread)</option>
@@ -29,18 +34,18 @@
       </select>
     </aside>
 
-    <div>
-      <div style="display:flex;gap:8px;margin-bottom:12px">
-        <input id="inbox-search" placeholder="Search subject, sender, recipient, or body..." style="flex:1">
+    <div class="inbox-content">
+      <div class="inbox-toolbar">
+        <input id="inbox-search" type="search" placeholder="Search subject, sender, recipient, or body..." aria-label="Search inbox">
         <button type="button" class="smallbtn" onclick="loadInbox()">Search</button>
-        <button type="button" class="smallbtn secondary" onclick="loadInbox()">↻ Refresh</button>
+        <button type="button" class="smallbtn secondary inbox-refresh" onclick="loadInbox()">Refresh</button>
       </div>
 
-      <div id="inbox-list" class="tablewrap">
+      <div id="inbox-list" class="tablewrap inbox-list">
         <div class="empty">Loading messages...</div>
       </div>
 
-      <div id="thread-view" style="display:none;margin-top:16px;border:1px solid #e2e8f0;border-radius:8px;padding:16px"></div>
+      <div id="thread-view" class="thread-panel" hidden></div>
     </div>
   </div>
 </section>
@@ -50,6 +55,11 @@ let currentFolder = 'all';
 document.querySelectorAll('.folder-btn').forEach(btn => {
   btn.addEventListener('click', () => {
     currentFolder = btn.dataset.folder;
+    document.querySelectorAll('.folder-btn').forEach(folderBtn => {
+      const selected = folderBtn === btn;
+      folderBtn.classList.toggle('active', selected);
+      folderBtn.setAttribute('aria-pressed', String(selected));
+    });
     loadInbox();
   });
 });
@@ -72,16 +82,18 @@ async function loadInbox() {
   }
   list.innerHTML = `
     <table>
-      <tr><th>ACCOUNT</th><th>FROM / TO</th><th>SUBJECT</th><th>DELIVERY</th><th>REPLY</th></tr>
+    <thead><tr><th>ACCOUNT</th><th>FROM / TO</th><th>SUBJECT</th><th>DELIVERY</th><th>REPLY</th></tr></thead>
+    <tbody>
       ${data.messages.map(m => `
-        <tr style="cursor:pointer" onclick="${m.thread_id ? `openThread(${m.thread_id})` : ''}">
+      <tr class="${m.is_read ? '' : 'unread'}" ${m.thread_id ? `tabindex="0" role="button" onclick="openThread(${m.thread_id})" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();openThread(${m.thread_id})}"` : ''}>
           <td><small>${esc(m.sender_account_email || '—')}</small></td>
           <td><small>${m.direction === 'inbound' ? esc(m.sender_email) : 'To: ' + esc(m.recipient_email)}</small></td>
-          <td><b>${esc(m.subject || '(No subject)')}</b><small style="display:block">${esc(m.snippet)}</small></td>
+          <td><b>${esc(m.subject || '(No subject)')}</b><small class="message-snippet">${esc(m.snippet)}</small></td>
           <td><span class="pill">${esc(m.delivery_status)}</span></td>
           <td><span class="pill">${esc(m.reply_status)}</span></td>
         </tr>
       `).join('')}
+    </tbody>
     </table>
   `;
 }
@@ -91,15 +103,21 @@ async function openThread(threadId) {
   if (!res.ok) return;
   const data = await res.json();
   const box = document.getElementById('thread-view');
-  box.style.display = 'block';
+  box.hidden = false;
   box.innerHTML = `
-    <h4 style="margin:0 0 12px">${esc(data.thread.subject || '(No subject)')}</h4>
+    <div class="thread-heading">
+      <div>
+        <span class="inbox-label">Conversation</span>
+        <h4>${esc(data.thread.subject || '(No subject)')}</h4>
+      </div>
+      <button type="button" class="smallbtn secondary" onclick="document.getElementById('thread-view').hidden=true">Close</button>
+    </div>
     ${data.messages.map(m => `
-      <div style="border-top:1px solid #e2e8f0;padding:12px 0">
-        <div style="font-size:12px;color:#64748b">
-          <b>${esc(m.sender_email)}</b> → ${esc(m.recipient_email)} · ${esc(m.delivery_status)}
+      <div class="thread-message">
+        <div class="thread-meta">
+          <b>${esc(m.sender_email)}</b><span>to ${esc(m.recipient_email)}</span><span class="pill">${esc(m.delivery_status)}</span>
         </div>
-        <p style="white-space:pre-line;margin:8px 0 0">${esc(m.body)}</p>
+        <p>${esc(m.body)}</p>
       </div>
     `).join('')}
   `;

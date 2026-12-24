@@ -12,10 +12,11 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
-from backend.automation_models import FollowUpSchedule
+from backend.automation_models import EmailMessage, FollowUpSchedule
 from backend.db import Session
+from backend.services_tracking.contact_safety import is_do_not_contact_status
 
 DEFAULT_DELAY_DAYS = 3
 DEFAULT_MAX_FOLLOWUPS = 2
@@ -166,6 +167,12 @@ def process_due_followups(
                 summary["cancelled"] += 1
                 continue
 
+            if is_do_not_contact_status(lead.status):
+                row.status = "cancelled"
+                row.cancelled_reason = f"Lead status suppresses outreach ({lead.status})"
+                summary["cancelled"] += 1
+                continue
+
             # Campaign pause check
             if row.campaign_id:
                 camp = s.get(EmailCampaign, row.campaign_id)
@@ -174,7 +181,10 @@ def process_due_followups(
 
             # Suppression (unsubscribe / hard bounce) check
             sup = s.scalar(
-                select(EmailSuppression).where(EmailSuppression.email == lead.email.strip().lower())
+                select(EmailSuppression).where(
+                    func.lower(func.trim(EmailSuppression.email))
+                    == lead.email.strip().casefold()
+                )
             )
             if sup:
                 row.status = "cancelled"
@@ -186,25 +196,75 @@ def process_due_followups(
             reply = s.scalar(
                 select(EmailReply).where(EmailReply.lead_id == lead.id).limit(1)
             )
-            if reply:
+            inbound_message = s.scalar(
+                select(EmailMessage.id)
+                .where(
+                    EmailMessage.lead_id == lead.id,
+                    EmailMessage.direction == "inbound",
+                )
+                .limit(1)
+            )
+            if reply or inbound_message:
                 row.status = "cancelled"
-                row.cancelled_reason = f"Reply received ({reply.classification})"
+                row.cancelled_reason = (
+                    f"Reply received ({reply.classification})"
+                    if reply
+                    else "Reply received (Unified Inbox message)"
+                )
                 summary["cancelled"] += 1
                 continue
 
             # Generate contextual follow-up copy via Groq/LangChain if empty
             if not row.body:
-                ok, parsed, _err = generate_followup_copy(
+                history_query = select(EmailMessage).where(
+                    EmailMessage.lead_id == lead.id
+                )
+                if row.campaign_id is not None:
+                    history_query = history_query.where(
+                        EmailMessage.campaign_id == row.campaign_id
+                    )
+                history_rows = s.scalars(
+                    history_query.order_by(EmailMessage.created_at.asc())
+                ).all()
+                conversation_history = "\n\n".join(
+                    (
+                        f"{message.direction.upper()} | "
+                        f"From: {message.sender_email} | To: {message.recipient_email} | "
+                        f"Subject: {message.subject}\n{message.body}"
+                    )
+                    for message in history_rows
+                )
+                ok, parsed, error = generate_followup_copy(
                     business_name=lead.business_name,
                     previous_subject=lead.subject or row.subject or "Following up",
                     sequence_number=row.sequence_number,
                     delay_days=row.delay_days,
                     invoker=ai_invoker,
+                    conversation_history=conversation_history,
                 )
-                if ok and parsed is not None:
-                    row.subject = (parsed.subject or f"Following up: {lead.business_name}")[:500]
-                    row.body = parsed.body or ""
-                    row.reason = (parsed.reason or row.reason)[:255]
+                if not ok or parsed is None:
+                    row.status = "cancelled"
+                    row.cancelled_reason = (
+                        f"Groq follow-up generation failed: {error or 'invalid response'}"
+                    )[:255]
+                    summary["cancelled"] += 1
+                    continue
+                if not parsed.should_send:
+                    row.status = "cancelled"
+                    row.cancelled_reason = (
+                        parsed.reason or "Groq recommended not sending a follow-up."
+                    )[:255]
+                    summary["cancelled"] += 1
+                    continue
+                if not parsed.body.strip():
+                    row.status = "cancelled"
+                    row.cancelled_reason = "Groq returned an empty follow-up body."
+                    summary["cancelled"] += 1
+                    continue
+
+                row.subject = (parsed.subject or f"Following up: {lead.business_name}")[:500]
+                row.body = parsed.body.strip()
+                row.reason = (parsed.reason or row.reason)[:255]
 
             if require_approval:
                 row.status = "awaiting_approval"

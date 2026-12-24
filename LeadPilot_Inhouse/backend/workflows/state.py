@@ -23,6 +23,13 @@ class LeadWorkflowState(TypedDict, total=False):
     email: str
     phone: str
     category: str
+    verified_facts: str
+    pain_points: list[str] | str
+    recommendations: list[str] | str
+    intelligence_summary: str
+    intelligence_confidence: int
+    industry: str
+    intelligence_ready: bool
     is_valid: bool
     is_duplicate: bool
     enrichment_status: str  # pending, complete, incomplete
@@ -37,9 +44,20 @@ class LeadWorkflowState(TypedDict, total=False):
     email_sent: bool
     reply_detected: bool
     reply_category: str
+    reply_subject: str
+    reply_sender_email: str
+    reply_body: str
     unsubscribed: bool
     hard_bounce: bool
+    do_not_contact: bool
+    rejected: bool
+    lead_status: str
+    conversation_history: str
     followup_scheduled: bool
+    followup_subject: str
+    followup_body: str
+    followup_sequence_number: int
+    followup_delay_days: int
     current_node: str
     status: str  # running, paused, waiting_approval, completed, skipped, failed
     errors: list[str]
