@@ -12,11 +12,13 @@ _UNSUBSCRIBE_RE = re.compile(
     r"do not (?:contact|email)|don't (?:contact|email)|no further emails?)\b",
     re.IGNORECASE,
 )
+
 _REJECTION_RE = re.compile(
     r"\b(?:not interested|no thanks|not a fit|decline|please pass|"
     r"don't want|do not want)\b",
     re.IGNORECASE,
 )
+
 _DO_NOT_CONTACT_STATUSES = {
     "DNC",
     "DO NOT CONTACT",

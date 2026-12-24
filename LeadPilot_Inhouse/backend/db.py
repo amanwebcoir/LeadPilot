@@ -274,6 +274,11 @@ def _run_schema_migrations() -> None:
             ('email_senders', 'imap_enabled', 'ALTER TABLE email_senders ADD COLUMN imap_enabled BOOLEAN DEFAULT 0'),
             ('email_senders', 'last_imap_sync_at', 'ALTER TABLE email_senders ADD COLUMN last_imap_sync_at TIMESTAMP'),
         ],
+        6: [
+            # Phase 1: Cost Guard & Quota Tracking Tables
+            # These are created by SQLAlchemy's create_all() since ai_models.py is imported
+            # This migration is a no-op but marks version 6 as applied
+        ],
     }
 
     with engine.begin() as conn:

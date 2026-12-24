@@ -1979,6 +1979,9 @@ def api_workflow_checkpoints(limit: int = 50):
 @app.on_event("startup")
 async def startup_email_worker():
     """Initialize and start the email processing worker on app startup."""
+    # Import AI models to register tables with declarative base
+    import backend.ai_models  # noqa: F401
+    
     initialize_database()
     from backend.ai_provider import _ensure_default_providers
 

@@ -169,7 +169,7 @@ def _claim_batch(
                 .values(
                     status="processing",
                     claimed_at=now,
-                    claim_token=token,
+                    claim_token=token, 
                     claimed_from_status=claimed_from_status,
                     send_started_at=None,
                     sender_id=None,

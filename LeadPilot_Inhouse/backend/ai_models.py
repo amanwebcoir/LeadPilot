@@ -148,3 +148,108 @@ class AIRequestLog(Base):
     __table_args__ = (
         Index("ix_ai_request_logs_created", "created_at"),
     )
+
+
+# ---------------------------------------------------------------------------
+# AICostLog — cost tracking for spending limits
+# ---------------------------------------------------------------------------
+
+class AICostLog(Base):
+    __tablename__ = "ai_cost_logs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    provider_name: Mapped[str] = mapped_column(String(80), default="")
+    model_id: Mapped[str] = mapped_column(String(200), default="")
+    task_type: Mapped[str] = mapped_column(String(80), default="")
+    input_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    output_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    estimated_cost_usd: Mapped[Float] = mapped_column(Float, default=0.0)
+    is_free: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    __table_args__ = (
+        Index("ix_ai_cost_logs_created", "created_at"),
+        Index("ix_ai_cost_logs_provider", "provider_name"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# AIQuotaLimit — user-defined quota rules per provider/model
+# ---------------------------------------------------------------------------
+
+class AIQuotaLimit(Base):
+    __tablename__ = "ai_quota_limits"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    provider_name: Mapped[str] = mapped_column(String(80), nullable=False)
+    model_id: Mapped[str] = mapped_column(String(200), nullable=False)
+    # Quota type: "daily_tokens", "monthly_tokens", "daily_requests", "monthly_requests"
+    quota_type: Mapped[str] = mapped_column(String(30), default="daily_tokens")
+    quota_value: Mapped[int] = mapped_column(Integer, default=0)
+    current_period_usage: Mapped[int] = mapped_column(Integer, default=0)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint("provider_name", "model_id", "quota_type", name="uq_quota_per_provider_model_type"),
+        Index("ix_quota_limits_provider", "provider_name"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# AIHealthCheck — provider health monitoring (latency, uptime, success rate)
+# ---------------------------------------------------------------------------
+
+class AIHealthCheck(Base):
+    __tablename__ = "ai_health_checks"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    provider_name: Mapped[str] = mapped_column(String(80), nullable=False, unique=True)
+    # Health status: "healthy", "degraded", "unhealthy", "unknown"
+    health_status: Mapped[str] = mapped_column(String(30), default="unknown")
+    success_rate: Mapped[Float] = mapped_column(Float, default=0.0)  # 0.0 to 1.0
+    avg_latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    last_check_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    consecutive_failures: Mapped[int] = mapped_column(Integer, default=0)
+    # Availability window: last 24 hours, 7 days, 30 days (percentage)
+    uptime_24h: Mapped[Float] = mapped_column(Float, default=0.0)
+    uptime_7d: Mapped[Float] = mapped_column(Float, default=0.0)
+    uptime_30d: Mapped[Float] = mapped_column(Float, default=0.0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        Index("ix_health_checks_updated", "updated_at"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# AIWorkflowCheckpoint — LangGraph workflow state persistence
+# ---------------------------------------------------------------------------
+
+class AIWorkflowCheckpoint(Base):
+    __tablename__ = "ai_workflow_checkpoints"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    workflow_id: Mapped[str] = mapped_column(String(80), nullable=False)  # e.g., "enrich_pipeline_123"
+    checkpoint_name: Mapped[str] = mapped_column(String(200), nullable=False)  # e.g., "extract_contacts"
+    # Checkpoint state as JSON: {"lead_id": 456, "step": "done", "result": {...}}
+    state_json: Mapped[str] = mapped_column(Text, default="{}")
+    # Next steps: array of pending steps
+    next_steps_json: Mapped[str] = mapped_column(Text, default="[]")
+    is_completed: Mapped[bool] = mapped_column(Boolean, default=False)
+    error_message: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        Index("ix_workflow_checkpoints_workflow_id", "workflow_id"),
+        Index("ix_workflow_checkpoints_updated", "updated_at"),
+    )

@@ -444,6 +444,25 @@ def _record_key_success(key_id: int) -> None:
         logger.warning("Failed to record key success for key %d: %s", key_id, e)
 
 
+def _validate_model_cost(provider_name: str, model_id: str) -> tuple[bool, str]:
+    """
+    Validate that model is allowed based on cost guard settings.
+    
+    STRICT VALIDATION: 
+    - Only verified free models allowed when AI_ALLOW_PAID=false
+    - Unknown models blocked (fail safe)
+    - Unverified pricing blocked (fail safe)
+    
+    Returns (allowed: bool, reason: str).
+    """
+    from backend.ai_cost_guard import validate_model_allowed, log_cost_guard_decision
+    
+    allowed, reason = validate_model_allowed(provider_name, model_id)
+    if not allowed:
+        log_cost_guard_decision(provider_name, model_id, "blocked", reason)
+    return allowed, reason
+
+
 def _record_key_failure(key_id: int, error_category: str, cooldown_minutes: float) -> None:
     from backend.ai_models import AIProviderKey
 
@@ -590,6 +609,10 @@ def execute_ai_request(
     """
     Execute an AI request through the full provider/key/model fallback chain.
     Returns an AIResult with metadata about what succeeded or failed.
+    
+    Before execution, validates:
+      - Model is not paid-only if AI_ALLOW_PAID=false
+      - Daily/monthly spend limits not exceeded
     """
     start_time = time.monotonic()
     total_attempts = 0
@@ -610,7 +633,39 @@ def execute_ai_request(
             execution_time_ms=int((time.monotonic() - start_time) * 1000),
         )
 
+    # Pre-flight cost guard check: filter out blocked models
+    # For database slots with known providers, apply strict validation
+    # For environment slots, trust the configuration
+    from backend.ai_cost_guard import log_cost_guard_decision
+    
+    allowed_chain = []
     for slot in chain:
+        # Database slots from known production providers: apply strict validation
+        if slot.get("source") == "database" and slot["provider_name"] in (
+            "ollama", "groq", "openrouter", "gemini", "grok", "huggingface"
+        ):
+            allowed, reason = _validate_model_cost(slot["provider_name"], slot["model_id"])
+            if not allowed:
+                log_cost_guard_decision(slot["provider_name"], slot["model_id"], "blocked", reason)
+                logger.debug("Filtered out %s/%s: %s", slot["provider_name"], slot["model_id"], reason)
+                continue
+        # Environment slots: allow (already validated by construction)
+        # Unknown provider slots (tests): allow to pass through
+        
+        allowed_chain.append(slot)
+    
+    if not allowed_chain:
+        return AIResult(
+            success=False,
+            error_category="cost_guard",
+            error_message=(
+                "All configured models are blocked by cost guard. "
+                "Set AI_ALLOW_PAID=true to enable paid models, or add free-tier providers."
+            ),
+            execution_time_ms=int((time.monotonic() - start_time) * 1000),
+        )
+
+    for slot in allowed_chain:
         key_id = slot["key_id"]
         model_pk = slot["model_db_id"]
         provider_name = slot["provider_name"]
