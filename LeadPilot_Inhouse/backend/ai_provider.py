@@ -39,32 +39,16 @@ DEFAULT_PROVIDERS = [
         "priority": 10,
     },
     {
-        "provider_name": "openrouter",
-        "display_name": "OpenRouter",
-        "base_url": "https://openrouter.ai/api/v1",
+        "provider_name": "ollama",
+        "display_name": "Ollama (Local)",
+        "base_url": "http://localhost:11434/v1",
         "priority": 20,
-    },
-    {
-        "provider_name": "gemini",
-        "display_name": "Google Gemini",
-        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
-        "priority": 30,
-    },
-    {
-        "provider_name": "huggingface",
-        "display_name": "Hugging Face",
-        "base_url": "https://router.huggingface.co/v1",
-        "priority": 40,
     },
 ]
 
 _ENV_PROVIDER_ALIASES = {
     "groq": {"api_keys": ("GROQ_API_KEYS", "GROQ_API_KEY")},
-    "openrouter": {"api_keys": ("OPENROUTER_API_KEYS", "OPENROUTER_API_KEY")},
-    "gemini": {"api_keys": ("GEMINI_API_KEYS", "GEMINI_API_KEY")},
-    "huggingface": {
-        "api_keys": ("HUGGINGFACE_API_KEYS", "HUGGINGFACE_API_KEY", "HF_TOKEN")
-    },
+    "ollama": {"api_keys": ("OLLAMA_API_KEYS", "OLLAMA_API_KEY")},
 }
 
 # Maps task identifiers to the minimum capabilities a model must expose.
@@ -270,7 +254,7 @@ def _get_environment_provider_slots() -> list[dict]:
         for variable in aliases:
             keys.extend(_split_env_values(os.getenv(variable)))
         keys = list(dict.fromkeys(keys))
-        if not keys:
+        if not keys and provider_name != "ollama":
             continue
 
         models = _split_env_values(os.getenv(f"{prefix}_MODELS"))
@@ -278,8 +262,15 @@ def _get_environment_provider_slots() -> list[dict]:
         models = list(dict.fromkeys(models))
         if not models and provider_name == "groq":
             models = ["openai/gpt-oss-20b"]
+        if not models and provider_name == "ollama":
+            models = ["gemma4:e4b"]
         if not models:
             continue
+
+        # Ollama is local and does not require credentials. Use one empty-key
+        # slot when a model is configured so it can participate in fallback.
+        if provider_name == "ollama" and not keys:
+            keys = [""]
 
         for key_index, plain_key in enumerate(keys, start=1):
             for model_id in models:
@@ -287,7 +278,11 @@ def _get_environment_provider_slots() -> list[dict]:
                     {
                         "provider_name": provider_name,
                         "display_name": provider["display_name"],
-                        "base_url": provider["base_url"],
+                        "base_url": (
+                            os.getenv("OLLAMA_BASE_URL", provider["base_url"]).strip()
+                            if provider_name == "ollama"
+                            else provider["base_url"]
+                        ),
                         "key_id": None,
                         "plain_key": plain_key,
                         "model_db_id": None,
@@ -355,6 +350,7 @@ def _get_fallback_chain(task_type: str = "general") -> list[dict]:
         providers = (
             s.query(AIProvider)
             .filter(AIProvider.enabled == True)  # noqa: E712
+            .filter(AIProvider.provider_name.in_(["groq", "ollama"]))
             .order_by(AIProvider.priority.asc(), AIProvider.id.asc())
             .all()
         )
@@ -527,7 +523,8 @@ def _record_model_failure(model_pk: int, error_category: str, cooldown_minutes: 
 
 
 def _log_request(result: "AIResult", task_type: str = "") -> None:
-    from backend.ai_models import AIRequestLog
+    from sqlalchemy import case, func, select
+    from backend.ai_models import AIHealthCheck, AIRequestLog
 
     try:
         with Session() as s:
@@ -545,8 +542,58 @@ def _log_request(result: "AIResult", task_type: str = "") -> None:
                 )
             )
             s.commit()
+            if result.provider:
+                now = _utcnow()
+                cutoff = now - timedelta(hours=24)
+                total = s.scalar(
+                    select(func.count(AIRequestLog.id)).where(
+                        AIRequestLog.provider_name == result.provider,
+                        AIRequestLog.created_at >= cutoff,
+                    )
+                ) or 0
+                successes = s.scalar(
+                    select(func.sum(case((AIRequestLog.success.is_(True), 1), else_=0))).where(
+                        AIRequestLog.provider_name == result.provider,
+                        AIRequestLog.created_at >= cutoff,
+                    )
+                ) or 0
+                average_latency = s.scalar(
+                    select(func.avg(AIRequestLog.execution_time_ms)).where(
+                        AIRequestLog.provider_name == result.provider,
+                        AIRequestLog.created_at >= cutoff,
+                    )
+                ) or 0
+                health = s.scalar(
+                    select(AIHealthCheck).where(AIHealthCheck.provider_name == result.provider)
+                )
+                if health is None:
+                    health = AIHealthCheck(provider_name=result.provider)
+                    s.add(health)
+                health.success_rate = float(successes / total) if total else 0.0
+                health.avg_latency_ms = int(average_latency)
+                health.last_check_at = now
+                health.consecutive_failures = 0 if result.success else (health.consecutive_failures or 0) + 1
+                if health.consecutive_failures >= 3:
+                    health.health_status = "unhealthy"
+                elif health.success_rate < 0.8:
+                    health.health_status = "degraded"
+                else:
+                    health.health_status = "healthy"
+                s.commit()
     except Exception as e:
         logger.warning("Failed to log AI request: %s", e)
+
+
+def log_direct_provider_result(provider_name: str, model_id: str, success: bool, elapsed_ms: int, task_type: str = "general", error_category: str = "") -> None:
+    """Record a provider result from the structured legacy client adapters."""
+    _log_request(AIResult(
+        success=success,
+        provider=provider_name,
+        model_id=model_id,
+        attempts=1,
+        execution_time_ms=max(0, elapsed_ms),
+        error_category=error_category,
+    ), task_type)
 
 
 # ---------------------------------------------------------------------------
@@ -641,9 +688,7 @@ def execute_ai_request(
     allowed_chain = []
     for slot in chain:
         # Database slots from known production providers: apply strict validation
-        if slot.get("source") == "database" and slot["provider_name"] in (
-            "ollama", "groq", "openrouter", "gemini", "grok", "huggingface"
-        ):
+        if slot["provider_name"] in ("ollama", "groq"):
             allowed, reason = _validate_model_cost(slot["provider_name"], slot["model_id"])
             if not allowed:
                 log_cost_guard_decision(slot["provider_name"], slot["model_id"], "blocked", reason)
@@ -675,6 +720,25 @@ def execute_ai_request(
         slot_attempt = 0  # attempt counter for this specific slot
 
         while slot_attempt <= MAX_RETRY_TRANSIENT:
+            if provider_name in ("ollama", "groq"):
+                from backend.ai_cost_guard import reserve_ai_usage
+
+                try:
+                    reserved, reserve_reason = reserve_ai_usage(
+                        provider_name,
+                        slot["model_id"],
+                        task_type,
+                        prompt,
+                        system,
+                        slot.get("max_tokens") or 4096,
+                    )
+                except Exception as exc:
+                    reserved = False
+                    reserve_reason = f"AI usage guard unavailable ({type(exc).__name__}); request blocked safely."
+                if not reserved:
+                    last_error_category = "cost_guard"
+                    last_error_message = reserve_reason
+                    break
             total_attempts += 1
             slot_attempt += 1
 
@@ -773,6 +837,8 @@ def execute_ai_request(
     elapsed = int((time.monotonic() - start_time) * 1000)
     result = AIResult(
         success=False,
+        provider=provider_name if "provider_name" in locals() else "",
+        model_id=slot.get("model_id", "") if "slot" in locals() else "",
         attempts=total_attempts,
         fallback_used=len(chain) > 1,
         execution_time_ms=elapsed,

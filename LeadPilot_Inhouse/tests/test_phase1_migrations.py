@@ -205,13 +205,13 @@ class TestZeroCostPolicyEnforcement(unittest.TestCase):
         self.assertFalse(allowed)
         self.assertIn("Unknown model", reason)
 
-    def test_strict_validation_allows_verified_free_models(self):
-        """Verified free models should be allowed."""
+    def test_strict_validation_blocks_metered_hosted_models_by_default(self):
+        """Hosted models are blocked unless paid calls are explicitly enabled."""
         from backend.ai_cost_guard import validate_model_allowed
         
         allowed, reason = validate_model_allowed("groq", "openai/gpt-oss-20b")
-        self.assertTrue(allowed)
-        self.assertEqual(reason, "")
+        self.assertFalse(allowed)
+        self.assertIn("Paid model", reason)
 
     def test_paid_models_blocked_when_disabled(self):
         """Paid models should be blocked when AI_ALLOW_PAID=false."""
@@ -227,9 +227,9 @@ class TestZeroCostPolicyEnforcement(unittest.TestCase):
         """All slots in fallback chain should be validated."""
         from backend.ai_provider import _validate_model_cost
         
-        # Known free model
+        # Hosted Groq is metered and blocked by default.
         allowed, reason = _validate_model_cost("groq", "openai/gpt-oss-20b")
-        self.assertTrue(allowed)
+        self.assertFalse(allowed)
         
         # Unknown model in known provider (should fail)
         allowed, reason = _validate_model_cost("groq", "unknown-groq-model")
@@ -264,12 +264,9 @@ class TestCostTrackingAccuracy(unittest.TestCase):
         from sqlalchemy.orm import sessionmaker
         self.SessionLocal = sessionmaker(bind=self.engine, expire_on_commit=False)
 
-    def test_cost_calculation_free_models(self):
-        """Free models should show $0 cost."""
+    def test_cost_calculation_local_free_models(self):
+        """Local Ollama model usage is recorded at $0 cost."""
         from backend.ai_cost_guard import estimate_cost
-        
-        cost = estimate_cost("groq", "openai/gpt-oss-20b", input_tokens=1000, output_tokens=500)
-        self.assertEqual(cost, Decimal("0"))
         
         cost = estimate_cost("ollama", "qwen3.5:2b", input_tokens=5000, output_tokens=2000)
         self.assertEqual(cost, Decimal("0"))

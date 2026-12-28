@@ -1,4 +1,5 @@
 import json
+import os
 import secrets
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -7,13 +8,25 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
-from backend.db import Campaign, IntelligenceReport, Lead, PipelineJob, ScrapeJob, Session
+from backend.db import Campaign, IntelligenceReport, Lead, LeadQualityScore, PipelineJob, RejectedLead, ScrapeJob, Session
 from backend.services import audit_site, enrich_site, generate_outreach_email, scrape_google_maps
+from backend.services_tracking.duplicate_detection import detect_duplicate_comprehensive
+from backend.services_tracking.lead_scoring import calculate_lead_score
+from backend.services_tracking.rejection_tracking import track_rejected_lead
 
-MAX_WORKERS = 4
-AI_WORKERS = 2
+def _worker_setting(name: str, default: int, maximum: int) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return max(1, min(value, maximum))
+
+
+MAX_WORKERS = _worker_setting("LEADPILOT_SCRAPE_WORKERS", 4, 32)
+AI_WORKERS = _worker_setting("LEADPILOT_AI_WORKERS", 2, 20)
+PIPELINE_WORKERS = _worker_setting("LEADPILOT_PIPELINE_WORKERS", 2, 16)
 _scrape_executor = ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="gmaps-worker")
-_pipeline_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pipeline-mgr")
+_pipeline_executor = ThreadPoolExecutor(max_workers=PIPELINE_WORKERS, thread_name_prefix="pipeline-mgr")
 _lock = threading.Lock()
 
 # Maps pipeline_job_id -> "run" | "pause" | "stop"
@@ -173,14 +186,10 @@ def _execute_scrape_job(job_id: int) -> None:
         processed_keys = set(_load_string_list(job.progress_json))
         s.commit()
 
-        existing_rows = s.execute(
-            select(Lead.place_id, Lead.business_name, Lead.address).where(Lead.campaign_id == campaign_id)
-        ).all()
-        existing_pids = {pid for pid, _, _ in existing_rows if pid}
-        existing_na = {(name.strip().lower(), (addr or "").strip().lower()) for _, name, addr in existing_rows}
-
     def save_page(batch: list[dict]) -> None:
         nonlocal found_total, saved_total, skipped_total
+        rejections_to_track = []  # Phase 2: Collect rejections for later tracking
+        
         with _lock:
             with Session() as s:
                 added_now = 0
@@ -194,6 +203,7 @@ def _execute_scrape_job(job_id: int) -> None:
                         else f"na:{na_key[0]}|{na_key[1]}"
                     )
                     if progress_key in processed_keys:
+                        skipped_now += 1
                         continue
                     processed_keys.add(progress_key)
                     found_total += 1
@@ -201,28 +211,92 @@ def _execute_scrape_job(job_id: int) -> None:
 
                     contact_check = validate_lead_contact(item.get("email"), item.get("phone"))
                     if not contact_check["valid"]:
+                        # Phase 2: Collect rejection (track after transaction)
+                        rejections_to_track.append(({
+                            "campaign_id": campaign_id,
+                            "source_data": item,
+                            "rejection_reason": "Invalid or missing contact information",
+                            "rejection_category": "INVALID_CONTACT",
+                            "invalid_email": item.get("email") or None,
+                            "invalid_phone": item.get("phone") or None,
+                            "scrape_job_id": job_id,
+                        }))
                         skipped_now += 1
                         continue
                     item["phone"] = contact_check["phone"]
-                    if (pid and pid in existing_pids) or na_key in existing_na:
+                    
+                    # Phase 2: Call detect_duplicate_comprehensive BEFORE insertion
+                    # This uses all signals: place_id, name+address, email, phone, website
+                    dup_lead, dup_signal = detect_duplicate_comprehensive(
+                        campaign_id=campaign_id,
+                        place_id=pid,
+                        business_name=item["business_name"],
+                        address=item["address"],
+                        email=item.get("email") or "",
+                        phone=item.get("phone") or "",
+                        website=item.get("website") or "",
+                        session=s,  # Pass session to avoid nested session issues
+                    )
+                    
+                    if dup_lead:
+                        # Phase 2: Collect duplicate rejection (track after transaction)
+                        rejections_to_track.append(({
+                            "campaign_id": campaign_id,
+                            "source_data": item,
+                            "rejection_reason": f"Duplicate of lead #{dup_lead.id} (detected by {dup_signal})",
+                            "rejection_category": "DUPLICATE",
+                            "duplicate_of_lead_id": dup_lead.id,
+                            "scrape_job_id": job_id,
+                        }))
                         skipped_now += 1
                         continue
+                    
                     try:
                         with s.begin_nested():
-                            s.add(
-                                Lead(
-                                    campaign_id=campaign_id,
-                                    business_name=item["business_name"],
-                                    category=item["category"],
-                                    phone=item["phone"],
-                                    website=item["website"],
-                                    address=item["address"],
-                                    rating=item["rating"],
-                                    reviews=item["reviews"],
-                                    place_id=pid,
-                                    source="google_maps",
-                                )
+                            new_lead = Lead(
+                                campaign_id=campaign_id,
+                                business_name=item["business_name"],
+                                category=item["category"],
+                                phone=item["phone"],
+                                website=item["website"],
+                                address=item["address"],
+                                rating=item["rating"],
+                                reviews=item["reviews"],
+                                place_id=pid,
+                                source="google_maps",
                             )
+                            s.add(new_lead)
+                            s.flush()
+                            
+                            # Phase 2: Calculate quality score and persist
+                            try:
+                                overall_score, score_breakdown = calculate_lead_score(
+                                    email=item.get("email"),
+                                    phone=item.get("phone"),
+                                    category=item.get("category"),
+                                    website=item.get("website"),
+                                    address=item.get("address"),
+                                    rating=item.get("rating"),
+                                    reviews=item.get("reviews"),
+                                    business_name=item.get("business_name"),
+                                    place_id=pid,
+                                )
+                                quality_score = LeadQualityScore(
+                                    lead_id=new_lead.id,
+                                    overall_score=overall_score,
+                                    contact_validity_score=score_breakdown["contact_validity"]["score"],
+                                    business_relevance_score=score_breakdown["business_relevance"]["score"],
+                                    website_info_score=score_breakdown["website_info"]["score"],
+                                    service_opportunity_score=score_breakdown["service_opportunity"]["score"],
+                                    data_completeness_score=score_breakdown["data_completeness"]["score"],
+                                    score_breakdown_json=json.dumps(score_breakdown),
+                                    scoring_notes="",
+                                )
+                                s.add(quality_score)
+                            except Exception as scoring_error:
+                                # Log scoring error but don't fail - allow lead without score
+                                import sys
+                                print(f"Phase 2 scoring error: {scoring_error}", file=sys.stderr)
                             s.flush()
                     except IntegrityError:
                         duplicate = s.scalar(
@@ -239,14 +313,17 @@ def _execute_scrape_job(job_id: int) -> None:
                         )
                         if duplicate is None:
                             raise
+                        # Phase 2: Collect duplicate rejection (track after transaction)
+                        rejections_to_track.append(({
+                            "campaign_id": campaign_id,
+                            "source_data": item,
+                            "rejection_reason": f"Duplicate of lead #{duplicate}",
+                            "rejection_category": "DUPLICATE",
+                            "duplicate_of_lead_id": duplicate,
+                            "scrape_job_id": job_id,
+                        }))
                         skipped_now += 1
-                        if pid:
-                            existing_pids.add(pid)
-                        existing_na.add(na_key)
                         continue
-                    if pid:
-                        existing_pids.add(pid)
-                    existing_na.add(na_key)
                     added_now += 1
                 saved_total += added_now
                 skipped_total += skipped_now
@@ -259,6 +336,10 @@ def _execute_scrape_job(job_id: int) -> None:
                 job.progress_json = json.dumps(sorted(processed_keys))
                 job.claimed_at = _utcnow()
                 s.commit()
+        
+        # Phase 2: Track rejections after transaction commit (outside lock)
+        for rejection in rejections_to_track:
+            track_rejected_lead(**rejection)
 
     try:
         scrape_google_maps(query=query, limit=target, on_page=save_page)
@@ -281,7 +362,7 @@ def _execute_scrape_job(job_id: int) -> None:
                 job.found_count = found_total
                 job.saved_count = saved_total
                 job.skipped_count = skipped_total
-                job.error = str(e)
+                job.error = f"{type(e).__name__}: scrape worker failed; inspect local server logs."
                 job.finished_at = _utcnow()
                 job.claimed_at = None
                 job.claim_token = None
@@ -580,7 +661,7 @@ def _execute_pipeline_job(job_id: int) -> None:
                 job = s.get(PipelineJob, job_id)
                 if job and job.claim_token == claim_token:
                     job.status = "failed"
-                    job.error = str(e)[:500]
+                    job.error = f"{type(e).__name__}: pipeline worker failed; inspect local server logs."
                     job.current_lead = ""
                     job.finished_at = _utcnow()
                     job.claimed_at = None

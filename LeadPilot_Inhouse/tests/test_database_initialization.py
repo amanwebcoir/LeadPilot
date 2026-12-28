@@ -122,7 +122,7 @@ assert {'claimed_from_status', 'send_started_at', 'quota_deferred_from_status'} 
 assert {'sender_key', 'is_paused', 'resumed_at'} <= pause_columns
 assert 'smtp_quota_pauses' in tables
 assert row == (7, 'Existing campaign', 'paused')
-assert versions == [1, 2, 3, 4, 5, 6]
+assert versions == [1, 2, 3, 4, 5, 6, 7]
 """,
             ],
             cwd=PROJECT_ROOT,
@@ -144,7 +144,7 @@ assert versions == [1, 2, 3, 4, 5, 6]
         finally:
             connection.close()
         assert row == (7, "Existing campaign", "paused", 4, 2)
-        assert migration_versions == [(1,), (2,), (3,), (4,), (5,), (6,)]
+        assert migration_versions == [(1,), (2,), (3,), (4,), (5,), (6,), (7,)]
 
 
 def test_duplicate_queue_migration_fails_without_deleting_existing_rows():
@@ -198,3 +198,27 @@ with engine.connect() as connection:
 
         assert result.returncode == 0, result.stderr
         assert "preserved_queue_rows=2" in result.stdout
+
+
+def test_legacy_leads_missing_place_id_migrate_before_index_creation():
+    with tempfile.TemporaryDirectory(prefix="leadpilot-legacy-leads-") as directory:
+        database_path = Path(directory) / "legacy-leads.sqlite"
+        connection = sqlite3.connect(database_path)
+        try:
+            connection.execute("CREATE TABLE campaigns (id INTEGER PRIMARY KEY, name VARCHAR(180) NOT NULL UNIQUE, category VARCHAR(120), location VARCHAR(180), created_at DATETIME)")
+            connection.execute("INSERT INTO campaigns (id, name) VALUES (1, 'Legacy')")
+            connection.execute("CREATE TABLE leads (id INTEGER PRIMARY KEY, campaign_id INTEGER NOT NULL, business_name VARCHAR(220) NOT NULL, category VARCHAR(120), email VARCHAR(220), phone VARCHAR(80), website VARCHAR(500), address VARCHAR(500), status VARCHAR(40), score INTEGER, pain_points TEXT, recommendations TEXT, subject VARCHAR(500), email_body TEXT)")
+            connection.execute("INSERT INTO leads (id, campaign_id, business_name, address) VALUES (8, 1, 'Legacy lead', '1 Main')")
+            connection.commit()
+        finally:
+            connection.close()
+
+        result = subprocess.run(
+            [sys.executable, "-c", "from backend.db import initialize_database, engine; from sqlalchemy import inspect, text; initialize_database(); cols={c['name'] for c in inspect(engine).get_columns('leads')}; indexes={i['name'] for i in inspect(engine).get_indexes('leads')}; row=engine.connect().execute(text('SELECT id,business_name,place_id FROM leads WHERE id=8')).one(); assert 'place_id' in cols; assert 'uq_leads_campaign_place_id' in indexes; assert row == (8,'Legacy lead','')"],
+            cwd=PROJECT_ROOT,
+            env=_subprocess_env(database_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr

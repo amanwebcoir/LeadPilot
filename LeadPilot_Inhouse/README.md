@@ -26,26 +26,31 @@ Open http://127.0.0.1:8000. LeadPilot is unauthenticated; keep Uvicorn bound to 
 > Set `LEADPILOT_ENCRYPTION_KEY` before adding SMTP accounts; it protects stored SMTP passwords and must remain stable across restarts.
 
 ## Environment
-The supported LLM providers can be configured from `.env` instead of the Settings manager: `GROQ_API_KEY` / `GROQ_MODEL`, `OPENROUTER_API_KEY` / `OPENROUTER_MODEL`, `GEMINI_API_KEY` / `GEMINI_MODEL`, and `HUGGINGFACE_API_KEY` / `HUGGINGFACE_MODEL`. Use `*_API_KEYS` and `*_MODELS` for comma-separated multiple keys or models. When at least one complete environment provider/model pair is configured, environment configuration is authoritative and Settings/database AI keys and models are not used. If no complete environment pair is present, the existing Settings/database provider manager remains active. Requests are recorded in the recent AI request log and usage summary without storing API key values or prompts. Restart LeadPilot after changing `.env`.
+LeadPilot supports two LLM providers: Groq (cloud) and Ollama. Configure `GROQ_API_KEY` and optionally `GROQ_MODEL`; Ollama uses `OLLAMA_BASE_URL` (default `http://localhost:11434/v1`) and `OLLAMA_MODEL` (default `gemma4:e4b`). `OLLAMA_API_KEY` is optional for a protected or remote Ollama endpoint. `*_API_KEYS` and `*_MODELS` accept comma-separated values. Groq is tried first and Ollama is used as fallback. Settings/database configurations for other providers are ignored. Requests are recorded in the recent AI request log and usage summary without storing API key values or prompts. Restart LeadPilot after changing `.env`.
 
 Other environment settings include `SERPER_API_KEY`, `LEADPILOT_ENCRYPTION_KEY`, `DATABASE_URL`, and `COMPANY_NAME`.
+
+Worker pools are bounded and configurable with `LEADPILOT_SCRAPE_WORKERS` (default 4, maximum 32), `LEADPILOT_PIPELINE_WORKERS` (default 2, maximum 16), and `LEADPILOT_AI_WORKERS` (default 2, maximum 20). Tune these against provider quotas and database capacity; the synthetic benchmark does not establish an end-to-end production capacity.
 
 Example (replace placeholders locally; never commit the real keys):
 
 ```dotenv
 GROQ_API_KEY=your-groq-key
-GROQ_MODELS=model-id-one,model-id-two
-OPENROUTER_API_KEY=your-openrouter-key
-OPENROUTER_MODELS=provider/model-one,provider/model-two
-GEMINI_API_KEY=your-gemini-key
-GEMINI_MODEL=your-gemini-model-id
-HUGGINGFACE_API_KEY=your-huggingface-token
-HUGGINGFACE_MODELS=organization/model-one,organization/model-two
+GROQ_MODEL=openai/gpt-oss-20b
+OLLAMA_BASE_URL=http://localhost:11434/v1
+OLLAMA_MODEL=gemma4:e4b
+OLLAMA_API_KEY=your-ollama-key-if-required
 ```
 
-Hugging Face also accepts `HF_TOKEN` as an alias for `HUGGINGFACE_API_KEY`.
-
 There is no login or password protection. Run locally on `127.0.0.1` and do not expose this development application to a network. Keep the existing `LEADPILOT_ENCRYPTION_KEY` unchanged if SMTP passwords or AI keys are already stored in the database.
+
+## Database backup and recovery
+
+For SQLite, `POST /admin/backups` creates an online, integrity-checked snapshot under `data/backups/`; `GET /admin/backups` lists recent snapshots and `GET /admin/backups/verify?name=<filename>` verifies one. These administrative routes accept loopback requests by default. Set `LEADPILOT_ADMIN_ALLOWLIST` to comma-separated trusted IP addresses or CIDRs when office-network access is needed. Backup files are ignored by Git and should also be copied to protected off-host storage.
+
+For PostgreSQL, the application reports backup as unsupported and recommends a deployment-managed `pg_dump`. Run it from a secured host using the deployment's secret manager, verify the dump with `pg_restore --list`, and store it off-host. Do not put credentials in shell history or command arguments.
+
+Restore procedure: stop the application, preserve the current database file, verify the selected SQLite snapshot, and restore it to a new filename with `restore_sqlite_backup_to_new_file` from `backend.backup`. Review that file, then perform any operational cutover manually while the application is stopped. LeadPilot never overwrites or restores into the active database automatically. For PostgreSQL, use the deployment's documented restore process into a separate database and validate it before cutover.
 
 For an optional local SMTP fallback, add the following to `.env` and set `SMTP_ENV_ENABLED=true` only when you want to use it:
 

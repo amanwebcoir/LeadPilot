@@ -2,7 +2,7 @@
 Groq-only LangChain client wrapper with Pydantic structured-output validation.
 
 Uses `langchain_groq.ChatGroq` when installed, otherwise the Groq SDK. A Groq
-configuration failure is reported rather than routed to another provider.
+configuration or request failure falls back to the configured local Ollama model.
 Never logs or exposes API keys.
 """
 
@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import time
 from typing import Callable, Type, TypeVar
 
 from pydantic import BaseModel, ValidationError
@@ -79,13 +80,29 @@ def _extract_json_object(raw: str) -> dict:
 
 def _default_groq_invoke(system: str, prompt: str) -> tuple[bool, str]:
     """Invoke Groq using LangChain ChatGroq, or the Groq SDK when unavailable."""
+    started = time.monotonic()
     slots = _groq_slots()
     if not slots:
-        return False, "Groq is not configured with an enabled API key and chat model."
+        from backend.ai.ollama_client import _default_ollama_invoke
+
+        return _default_ollama_invoke(system, prompt)
 
     slot = slots[0]
     api_key = str(slot.get("plain_key") or "")
     model = str(slot.get("model_id") or DEFAULT_GROQ_MODEL)
+    from backend.ai_cost_guard import reserve_ai_usage
+
+    try:
+        allowed, reason = reserve_ai_usage("groq", model, "general", prompt, system, 4096)
+    except Exception as exc:
+        allowed, reason = False, f"usage guard unavailable ({type(exc).__name__})"
+    if not allowed:
+        logger.info("Hosted Groq request blocked by cost guard; trying configured local Ollama fallback.")
+        from backend.ai_provider import log_direct_provider_result
+        log_direct_provider_result("groq", model, False, int((time.monotonic() - started) * 1000), error_category="cost_guard")
+        from backend.ai.ollama_client import _default_ollama_invoke
+
+        return _default_ollama_invoke(system, prompt)
     try:
         from langchain_core.messages import HumanMessage, SystemMessage  # type: ignore
         from langchain_groq import ChatGroq  # type: ignore
@@ -118,13 +135,27 @@ def _default_groq_invoke(system: str, prompt: str) -> tuple[bool, str]:
             content = (response.choices[0].message.content or "").strip()
         except Exception as exc:
             logger.warning("Groq SDK call failed (%s).", type(exc).__name__)
-            return False, f"Groq request failed: {type(exc).__name__}"
+            from backend.ai_provider import log_direct_provider_result
+            log_direct_provider_result("groq", model, False, int((time.monotonic() - started) * 1000), error_category="provider_error")
+            from backend.ai.ollama_client import _default_ollama_invoke
+
+            return _default_ollama_invoke(system, prompt)
     except Exception as exc:
         logger.warning("ChatGroq call failed (%s).", type(exc).__name__)
-        return False, f"Groq request failed: {type(exc).__name__}"
+        from backend.ai_provider import log_direct_provider_result
+        log_direct_provider_result("groq", model, False, int((time.monotonic() - started) * 1000), error_category="provider_error")
+        from backend.ai.ollama_client import _default_ollama_invoke
+
+        return _default_ollama_invoke(system, prompt)
 
     if not content:
-        return False, "Groq returned an empty response."
+        from backend.ai_provider import log_direct_provider_result
+        log_direct_provider_result("groq", model, False, int((time.monotonic() - started) * 1000), error_category="empty_response")
+        from backend.ai.ollama_client import _default_ollama_invoke
+
+        return _default_ollama_invoke(system, prompt)
+    from backend.ai_provider import log_direct_provider_result
+    log_direct_provider_result("groq", model, True, int((time.monotonic() - started) * 1000))
     return True, content
 
 

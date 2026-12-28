@@ -72,7 +72,7 @@
       <input type="hidden" name="campaign_id" value="{{ c.id }}">
       <input type="hidden" name="redirect_to" value="/campaigns">
     </form>
-    <form id="del-{{ c.id }}" method="post" action="/campaigns/{{ c.id }}/delete" style="display:none"></form>
+    <form id="del-{{ c.id }}" method="post" action="/campaigns/{{ c.id }}/delete" style="display:none"><input type="hidden" name="confirm" value="true"></form>
     {% endfor %}
     {% else %}
     <div class="empty">No campaigns created yet.</div>

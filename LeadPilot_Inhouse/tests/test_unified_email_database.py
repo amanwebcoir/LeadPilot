@@ -143,30 +143,47 @@ def test_inbox_sync_state_and_followup_schedule_created():
         session.flush()
         lead_id = lead.id
         campaign_id = email_campaign.id
+        sync_id = None
+        followup_id = None
 
         sync = InboxSyncState(account_key=f"imap@example.com-{suffix}", last_uid="12345")
         session.add(sync)
-        session.add(
-            FollowUpSchedule(
-                lead_id=lead_id,
-                campaign_id=campaign_id,
-                sequence_number=1,
-                max_followups=2,
-                delay_days=3,
-                scheduled_for=__import__("datetime").datetime.utcnow(),
-                status="scheduled",
-            )
+        followup = FollowUpSchedule(
+            lead_id=lead_id,
+            campaign_id=campaign_id,
+            sequence_number=1,
+            max_followups=2,
+            delay_days=3,
+            scheduled_for=__import__("datetime").datetime.utcnow(),
+            status="scheduled",
         )
+        session.add(followup)
         session.commit()
         sync_id = sync.id
+        followup_id = followup.id
 
-    with Session() as session:
-        loaded = session.get(InboxSyncState, sync_id)
-        assert loaded.account_key.endswith(suffix)
-        assert loaded.last_uid == "12345"
-        followups = session.query(FollowUpSchedule).filter_by(lead_id=lead_id).all()
-        assert len(followups) == 1
-        assert followups[0].status == "scheduled"
+    try:
+        with Session() as session:
+            loaded = session.get(InboxSyncState, sync_id)
+            assert loaded.account_key.endswith(suffix)
+            assert loaded.last_uid == "12345"
+            followups = session.query(FollowUpSchedule).filter_by(lead_id=lead_id).all()
+            assert len(followups) == 1
+            assert followups[0].status == "scheduled"
+    finally:
+        with Session() as session:
+            if followup_id:
+                f = session.get(FollowUpSchedule, followup_id)
+                if f:
+                    session.delete(f)
+            if sync_id:
+                s = session.get(InboxSyncState, sync_id)
+                if s:
+                    session.delete(s)
+            session.query(Lead).filter_by(id=lead_id).delete()
+            session.query(EmailCampaign).filter_by(id=campaign_id).delete()
+            session.query(Campaign).filter(Campaign.name.like(f"Inbox Sync Test%")).delete()
+            session.commit()
 
 
 def test_email_reply_unique_message_id():

@@ -140,14 +140,10 @@
   <h3>Environment variables</h3>
   <pre>GROQ_API_KEY=your_key
 GROQ_MODEL=openai/gpt-oss-20b
-OPENROUTER_API_KEY=your_key
-OPENROUTER_MODELS=provider/model-a,provider/model-b
-GEMINI_API_KEY=your_key
-GEMINI_MODEL=your-model-id
-HUGGINGFACE_API_KEY=your_key
-HUGGINGFACE_MODELS=organization/model-a,organization/model-b
-# Optional multiple keys: PROVIDER_API_KEYS=key1,key2
-# Optional multiple models: PROVIDER_MODELS=model1,model2</pre>
+OLLAMA_BASE_URL=http://localhost:11434/v1
+OLLAMA_MODEL=gemma4:e4b
+OLLAMA_API_KEY=your_key_if_required
+# Groq is tried first; Ollama is the local fallback.</pre>
   {% if env_ai_providers %}
   <h4>Environment LLM providers</h4>
   <div class="tablewrap">

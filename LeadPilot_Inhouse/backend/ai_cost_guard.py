@@ -57,21 +57,30 @@ PROVIDER_PRICING = {
         "is_free": True,
         "is_paid": False,
         "is_local": True,
-        "default_models": ["qwen3.5:2b", "qwen3.5:4b-q4_K_M"],
+        "default_models": ["gemma4:e4b"],
         "models": {
+            "gemma4:e4b": {"cost_per_1k_tokens": Decimal("0"), "is_free": True},
             "qwen3.5:2b": {"cost_per_1k_tokens": Decimal("0"), "is_free": True},
             "qwen3.5:4b-q4_K_M": {"cost_per_1k_tokens": Decimal("0"), "is_free": True},
         }
     },
     "groq": {
-        "display_name": "Groq",
-        "is_free": True,
-        "is_paid": False,
+        "display_name": "Groq (hosted, metered)",
+        "is_free": False,
+        "is_paid": True,
         "is_local": False,
         "default_models": ["openai/gpt-oss-20b", "openai/gpt-oss-120b"],
         "models": {
-            "openai/gpt-oss-20b": {"cost_per_1k_tokens": Decimal("0"), "is_free": True},
-            "openai/gpt-oss-120b": {"cost_per_1k_tokens": Decimal("0"), "is_free": True},
+            "openai/gpt-oss-20b": {
+                "cost_per_1k_input_tokens": Decimal("0.00017"),
+                "cost_per_1k_output_tokens": Decimal("0.00036"),
+                "is_free": False,
+            },
+            "openai/gpt-oss-120b": {
+                "cost_per_1k_input_tokens": Decimal("0.00033"),
+                "cost_per_1k_output_tokens": Decimal("0.00071"),
+                "is_free": False,
+            },
             # Test model (used in unit tests)
             "fast-model": {"cost_per_1k_tokens": Decimal("0"), "is_free": True},
         }
@@ -192,6 +201,8 @@ def validate_model_allowed(provider_name: str, model_id: str) -> tuple[bool, str
     
     # Check if model is known in this provider
     if model_id not in config.get("models", {}):
+        if is_provider_local(provider_name):
+            return True, ""
         return False, f"Unknown model '{model_id}' on {provider_name}. Not in verified model list."
     
     model_info = config["models"][model_id]
@@ -212,10 +223,9 @@ async def check_daily_spend_limit(session) -> tuple[bool, str]:
     """
     max_daily = get_max_daily_spend()
     if max_daily <= 0:
-        # No limit or zero limit means blocking all paid calls
-        return True, ""
+        return False, "Paid AI calls require a positive MAX_DAILY_AI_SPEND_USD limit."
     
-    from backend.ai_models import AICostLog
+    from backend.ai_models import AICostLog, AIQuotaLimit
     
     today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     today_start = today_start.replace(tzinfo=None)
@@ -241,9 +251,9 @@ async def check_monthly_spend_limit(session) -> tuple[bool, str]:
     """
     max_monthly = get_max_monthly_spend()
     if max_monthly <= 0:
-        return True, ""
+        return False, "Paid AI calls require a positive MAX_MONTHLY_AI_SPEND_USD limit."
     
-    from backend.ai_models import AICostLog
+    from backend.ai_models import AICostLog, AIQuotaLimit
     
     now = datetime.now(timezone.utc)
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
@@ -331,6 +341,91 @@ def estimate_cost(
         return cost_per_1k * total_tokens / 1000
     
     return cost_in + cost_out
+
+
+def reserve_ai_usage(provider_name: str, model_id: str, task_type: str, prompt: str, system: str, output_token_cap: int = 4096) -> tuple[bool, str]:
+    """Record a conservative token/cost estimate before an AI request.
+
+    Hosted usage is reserved at the requested output cap so concurrent jobs
+    cannot silently bypass configured spend ceilings within this process.
+    """
+    from backend.ai_models import AICostLog, AIQuotaLimit
+    from backend.db import Session
+
+    model_info = get_provider_config(provider_name).get("models", {}).get(model_id)
+    if model_info is None and is_provider_local(provider_name):
+        model_info = {"is_free": True, "cost_per_1k_tokens": Decimal("0")}
+    if model_info is None:
+        return False, "No verified pricing is available for this provider/model."
+    input_tokens = max(1, (len(prompt) + len(system) + 3) // 4)
+    output_tokens = max(0, int(output_token_cap))
+    cost = estimate_cost(provider_name, model_id, input_tokens, output_tokens)
+    free = bool(model_info.get("is_free", False))
+
+    with Session() as session:
+        if not free:
+            if not is_paid_calls_allowed():
+                return False, "Paid AI calls are disabled (AI_ALLOW_PAID=false)."
+            daily_limit = get_max_daily_spend()
+            monthly_limit = get_max_monthly_spend()
+            if daily_limit <= 0 or monthly_limit <= 0:
+                return False, "Paid AI calls require positive daily and monthly spend limits."
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+            day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            today = session.execute(select(func.sum(AICostLog.estimated_cost_usd)).where(AICostLog.created_at >= day_start)).scalar() or 0
+            month = session.execute(select(func.sum(AICostLog.estimated_cost_usd)).where(AICostLog.created_at >= month_start)).scalar() or 0
+            if Decimal(str(today)) + cost > daily_limit or Decimal(str(month)) + cost > monthly_limit:
+                return False, "AI request blocked because its estimated cost would exceed a configured spend limit."
+
+        quota_limits = session.scalars(
+            select(AIQuotaLimit).where(
+                AIQuotaLimit.provider_name == provider_name,
+                AIQuotaLimit.model_id == model_id,
+                AIQuotaLimit.enabled.is_(True),
+            )
+        ).all()
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        for quota in quota_limits:
+            if quota.quota_type.startswith("daily_"):
+                period_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            elif quota.quota_type.startswith("monthly_"):
+                period_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            else:
+                return False, f"Unsupported AI quota type '{quota.quota_type}' is blocking this request."
+            period = select(AICostLog).where(
+                AICostLog.provider_name == provider_name,
+                AICostLog.model_id == model_id,
+                AICostLog.created_at >= period_start,
+            )
+            if quota.quota_type.endswith("_tokens"):
+                usage = session.scalar(
+                    select(func.coalesce(func.sum(AICostLog.input_tokens + AICostLog.output_tokens), 0)).where(
+                        AICostLog.provider_name == provider_name,
+                        AICostLog.model_id == model_id,
+                        AICostLog.created_at >= period_start,
+                    )
+                ) or 0
+                requested = input_tokens + output_tokens
+            elif quota.quota_type.endswith("_requests"):
+                usage = session.scalar(select(func.count()).select_from(period.subquery())) or 0
+                requested = 1
+            else:
+                return False, f"Unsupported AI quota type '{quota.quota_type}' is blocking this request."
+            if usage + requested > quota.quota_value:
+                return False, f"Configured {quota.quota_type} quota is exhausted for {provider_name}/{model_id}."
+
+        session.add(AICostLog(
+            provider_name=provider_name,
+            model_id=model_id,
+            task_type=task_type or "general",
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            estimated_cost_usd=float(cost),
+            is_free=free,
+        ))
+        session.commit()
+    return True, ""
 
 
 # ---------------------------------------------------------------------------

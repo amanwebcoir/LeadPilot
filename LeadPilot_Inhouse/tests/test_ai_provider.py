@@ -189,6 +189,10 @@ class TestFallbackChain(unittest.TestCase):
         self._am = am
         self._patcher = patch.object(ap, "Session", self._Session)
         self._patcher.start()
+        # These tests exercise database routing independently of the default
+        # local Ollama environment slot.
+        self._env_patcher = patch.object(ap, "_get_environment_provider_slots", return_value=[])
+        self._env_patcher.start()
 
         import backend.ai_provider as _ap2
         with _ap2._cooldown_lock:
@@ -196,6 +200,7 @@ class TestFallbackChain(unittest.TestCase):
             _ap2._model_cooldowns.clear()
 
     def tearDown(self):
+        self._env_patcher.stop()
         self._patcher.stop()
 
     def _add_provider_key_model(self, session_factory, pname="groq"):
@@ -241,7 +246,7 @@ class TestFallbackChain(unittest.TestCase):
     def test_environment_keys_and_models_build_safe_priority_slots(self):
         variables = {
             f"{provider}_{suffix}": ""
-            for provider in ("GROQ", "OPENROUTER", "GEMINI", "HUGGINGFACE")
+            for provider in ("GROQ", "OLLAMA", "OPENROUTER", "GEMINI", "HUGGINGFACE")
             for suffix in ("API_KEY", "API_KEYS", "MODEL", "MODELS")
         }
         variables["HF_TOKEN"] = ""
@@ -249,16 +254,19 @@ class TestFallbackChain(unittest.TestCase):
             {
                 "GROQ_API_KEYS": "dummy-groq-one,dummy-groq-two",
                 "GROQ_MODELS": "groq-model-one,groq-model-two",
-                "GEMINI_API_KEY": "dummy-gemini-key",
-                "GEMINI_MODEL": "gemini-model",
+                "OLLAMA_API_KEY": "ollama-key",
+                "OLLAMA_MODEL": "gemma4:e4b",
             }
         )
         self._add_provider_key_model(self._Session)
 
         with patch.dict(os.environ, variables):
+            self._env_patcher.stop()
             chain = self._ap._get_fallback_chain("general")
             summary = self._ap.get_environment_provider_summary()
+            self._env_patcher.start()
 
+        # Groq: 2 keys × 2 models = 4 slots, Ollama: 1 key × 1 model = 1 slot, Total = 5
         self.assertEqual(len(chain), 5)
         self.assertEqual(chain[0]["provider_name"], "groq")
         self.assertEqual(chain[0]["plain_key"], "dummy-groq-one")
@@ -267,10 +275,10 @@ class TestFallbackChain(unittest.TestCase):
         self.assertTrue(all(slot["key_id"] is None for slot in chain))
         self.assertEqual(
             [(provider["provider_name"], provider["api_key_count"]) for provider in summary],
-            [("groq", 2), ("gemini", 1)],
+            [("groq", 2), ("ollama", 1)],
         )
         self.assertNotIn("dummy-groq-one", json.dumps(summary))
-        self.assertNotIn("dummy-gemini-key", json.dumps(summary))
+        self.assertNotIn("ollama-key", json.dumps(summary))
 
     def test_chain_built_correctly(self):
         self._add_provider_key_model(self._Session)
@@ -429,6 +437,8 @@ class TestExecuteAIRequest(unittest.TestCase):
         self._am = am
         self._sess_patcher = patch.object(ap, "Session", self._Session)
         self._sess_patcher.start()
+        self._env_patcher = patch.object(ap, "_get_environment_provider_slots", return_value=[])
+        self._env_patcher.start()
 
         with ap._cooldown_lock:
             ap._key_cooldowns.clear()
@@ -451,6 +461,15 @@ class TestExecuteAIRequest(unittest.TestCase):
         self._rkf_patcher.start()
         self._rmf_patcher = patch.object(ap, "_record_model_failure", return_value=None)
         self._rmf_patcher.start()
+
+        # AI provider tests use mocked requests. Explicitly allow their test
+        # slots and bypass persistent spend writes; no hosted call is made.
+        self._paid_guard_patcher = patch("backend.ai_cost_guard.is_paid_calls_allowed", return_value=True)
+        self._paid_guard_patcher.start()
+        self._reservation_patcher = patch("backend.ai_cost_guard.reserve_ai_usage", return_value=(True, ""))
+        self._reservation_patcher.start()
+        self._model_guard_patcher = patch.object(ap, "_validate_model_cost", return_value=(True, ""))
+        self._model_guard_patcher.start()
 
         self._add_slot()
 
@@ -489,6 +508,7 @@ class TestExecuteAIRequest(unittest.TestCase):
             s.commit()
 
     def tearDown(self):
+        self._env_patcher.stop()
         self._sess_patcher.stop()
         self._throttle_patcher.stop()
         self._log_patcher.stop()
@@ -496,6 +516,9 @@ class TestExecuteAIRequest(unittest.TestCase):
         self._rms_patcher.stop()
         self._rkf_patcher.stop()
         self._rmf_patcher.stop()
+        self._paid_guard_patcher.stop()
+        self._reservation_patcher.stop()
+        self._model_guard_patcher.stop()
 
     def test_success_path(self):
         with patch("backend.ai_provider._attempt_request", return_value=(True, "Hello world", "")):
@@ -655,7 +678,7 @@ class TestExecuteAIRequest(unittest.TestCase):
 
     def test_fallback_to_second_provider(self):
         """When first slot fails with rate_limit, second slot succeeds."""
-        self._add_slot(pname="openrouter")  # adds a second provider
+        self._add_slot(pname="ollama")  # adds the supported local fallback
 
         attempts = []
 
@@ -665,14 +688,15 @@ class TestExecuteAIRequest(unittest.TestCase):
                 return False, "rate limited", "rate_limit"
             return True, "Fallback success", ""
 
-        with patch("backend.ai_provider._attempt_request", side_effect=fake_attempt):
-            result = self._ap.execute_ai_request("test prompt")
+        with patch("backend.ai_provider._validate_model_cost", return_value=(True, "")):
+            with patch("backend.ai_provider._attempt_request", side_effect=fake_attempt):
+                result = self._ap.execute_ai_request("test prompt")
 
         self.assertTrue(result.success)
         self.assertEqual(result.content, "Fallback success")
         self.assertTrue(result.fallback_used)
         self.assertIn("groq", attempts)
-        self.assertIn("openrouter", attempts)
+        self.assertIn("ollama", attempts)
 
 
 # ---------------------------------------------------------------------------

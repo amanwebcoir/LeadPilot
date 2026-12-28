@@ -91,7 +91,7 @@ class TestProviderPricing(unittest.TestCase):
         self.assertTrue(is_provider_free_tier("ollama"))
         self.assertTrue(is_model_free("ollama", "qwen3.5:2b"))
 
-    def test_groq_is_free_not_local(self):
+    def test_groq_is_metered_not_local(self):
         from backend.ai_cost_guard import (
             is_provider_local,
             is_provider_free_tier,
@@ -99,8 +99,8 @@ class TestProviderPricing(unittest.TestCase):
         )
         
         self.assertFalse(is_provider_local("groq"))
-        self.assertTrue(is_provider_free_tier("groq"))
-        self.assertTrue(is_model_free("groq", "openai/gpt-oss-20b"))
+        self.assertFalse(is_provider_free_tier("groq"))
+        self.assertFalse(is_model_free("groq", "openai/gpt-oss-20b"))
 
     def test_gemini_free_tier(self):
         from backend.ai_cost_guard import is_model_free
@@ -149,14 +149,14 @@ class TestProviderPricing(unittest.TestCase):
 class TestModelValidation(unittest.TestCase):
     """Test model allowance validation."""
 
-    def test_free_model_allowed_even_with_paid_disabled(self):
+    def test_hosted_groq_model_blocked_when_paid_disabled(self):
         from backend.ai_cost_guard import validate_model_allowed
         
         with patch.dict(os.environ, {"AI_ALLOW_PAID": "false"}):
             allowed, reason = validate_model_allowed("groq", "openai/gpt-oss-20b")
         
-        self.assertTrue(allowed)
-        self.assertEqual(reason, "")
+        self.assertFalse(allowed)
+        self.assertIn("Paid model", reason)
 
     def test_paid_model_blocked_when_paid_disabled(self):
         from backend.ai_cost_guard import validate_model_allowed
@@ -190,11 +190,11 @@ class TestModelValidation(unittest.TestCase):
 class TestCostEstimation(unittest.TestCase):
     """Test cost estimation logic."""
 
-    def test_free_model_costs_zero(self):
+    def test_hosted_groq_model_costs_are_estimated(self):
         from backend.ai_cost_guard import estimate_cost
         
         cost = estimate_cost("groq", "openai/gpt-oss-20b", input_tokens=1000, output_tokens=500)
-        self.assertEqual(cost, Decimal("0"))
+        self.assertEqual(cost, Decimal("0.000350"))
 
     def test_paid_model_with_input_output_pricing(self):
         from backend.ai_cost_guard import estimate_cost
@@ -255,9 +255,9 @@ class TestCostGuardWithAIProvider(unittest.TestCase):
         
         # Simulate a chain with one free and one paid model
         with patch.dict(os.environ, {"AI_ALLOW_PAID": "false"}):
-            # Free model should pass
+            # Hosted model should be blocked unless paid use is explicitly enabled.
             free_ok, _ = validate_model_allowed("groq", "openai/gpt-oss-20b")
-            self.assertTrue(free_ok)
+            self.assertFalse(free_ok)
             
             # Paid model should fail
             paid_ok, _ = validate_model_allowed("grok", "grok-4.7")

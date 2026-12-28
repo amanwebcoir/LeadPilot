@@ -41,6 +41,7 @@ URL = _resolve_db_url()
 engine = create_engine(
     URL,
     connect_args={"check_same_thread": False, "timeout": 30} if URL.startswith("sqlite") else {},
+    pool_pre_ping=not URL.startswith("sqlite"),
 )
 
 if URL.startswith("sqlite"):
@@ -113,6 +114,7 @@ class Lead(Base):
             "place_id",
             unique=True,
             sqlite_where=text("trim(place_id) <> ''"),
+            postgresql_where=text("trim(place_id) <> ''"),
         ),
         Index(
             "uq_leads_campaign_name_address",
@@ -121,7 +123,11 @@ class Lead(Base):
             func.lower(func.trim(address)),
             unique=True,
             sqlite_where=text("trim(business_name) <> ''"),
+            postgresql_where=text("trim(business_name) <> ''"),
         ),
+        Index("ix_leads_campaign_id_id", "campaign_id", "id"),
+        Index("ix_leads_campaign_email_norm", "campaign_id", func.lower(func.trim(email))),
+        Index("ix_leads_campaign_phone_norm", "campaign_id", func.lower(func.trim(phone))),
     )
 
 
@@ -145,6 +151,8 @@ class ScrapeJob(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     campaign = relationship("Campaign", back_populates="jobs")
+
+    __table_args__ = (Index("ix_scrape_jobs_status_created", "status", "created_at", "id"),)
 
 
 class PipelineJob(Base):
@@ -170,6 +178,8 @@ class PipelineJob(Base):
 
     campaign = relationship("Campaign")
 
+    __table_args__ = (Index("ix_pipeline_jobs_status_created", "status", "created_at", "id"),)
+
 
 class IntelligenceReport(Base):
     __tablename__ = "intelligence_reports"
@@ -188,6 +198,47 @@ class IntelligenceReport(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 
     lead = relationship("Lead")
+
+
+class LeadQualityScore(Base):
+    """Phase 2: Lead quality scoring with breakdown of factors."""
+    __tablename__ = "lead_quality_scores"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    lead_id: Mapped[int] = mapped_column(ForeignKey("leads.id", ondelete="CASCADE"), unique=True)
+    overall_score: Mapped[int] = mapped_column(Integer, default=0)
+    contact_validity_score: Mapped[int] = mapped_column(Integer, default=0)
+    business_relevance_score: Mapped[int] = mapped_column(Integer, default=0)
+    website_info_score: Mapped[int] = mapped_column(Integer, default=0)
+    service_opportunity_score: Mapped[int] = mapped_column(Integer, default=0)
+    data_completeness_score: Mapped[int] = mapped_column(Integer, default=0)
+    score_breakdown_json: Mapped[str] = mapped_column(Text, default="{}")
+    scoring_notes: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    lead = relationship("Lead")
+
+
+class RejectedLead(Base):
+    """Phase 2: Track rejected leads with reason and timestamp."""
+    __tablename__ = "rejected_leads"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    campaign_id: Mapped[int] = mapped_column(ForeignKey("campaigns.id", ondelete="CASCADE"))
+    source_data_json: Mapped[str] = mapped_column(Text, default="{}")
+    rejection_reason: Mapped[str] = mapped_column(String(200), default="")
+    rejection_category: Mapped[str] = mapped_column(String(50), default="")
+    invalid_email: Mapped[str] = mapped_column(String(220), default="")
+    invalid_phone: Mapped[str] = mapped_column(String(80), default="")
+    duplicate_of_lead_id: Mapped[int | None] = mapped_column(ForeignKey("leads.id", ondelete="SET NULL"), nullable=True)
+    scrape_job_id: Mapped[int | None] = mapped_column(ForeignKey("scrape_jobs.id", ondelete="SET NULL"), nullable=True)
+    validation_hash: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    campaign = relationship("Campaign")
+    duplicate_lead = relationship("Lead")
+    scrape_job = relationship("ScrapeJob")
 
 
 def _run_schema_migrations() -> None:
@@ -271,13 +322,18 @@ def _run_schema_migrations() -> None:
             ('email_senders', 'imap_port', 'ALTER TABLE email_senders ADD COLUMN imap_port INTEGER DEFAULT 993'),
             ('email_senders', 'imap_username', "ALTER TABLE email_senders ADD COLUMN imap_username VARCHAR(255) DEFAULT ''"),
             ('email_senders', 'imap_encrypted_password', "ALTER TABLE email_senders ADD COLUMN imap_encrypted_password TEXT DEFAULT ''"),
-            ('email_senders', 'imap_enabled', 'ALTER TABLE email_senders ADD COLUMN imap_enabled BOOLEAN DEFAULT 0'),
+            ('email_senders', 'imap_enabled', 'ALTER TABLE email_senders ADD COLUMN imap_enabled BOOLEAN DEFAULT FALSE'),
             ('email_senders', 'last_imap_sync_at', 'ALTER TABLE email_senders ADD COLUMN last_imap_sync_at TIMESTAMP'),
         ],
         6: [
             # Phase 1: Cost Guard & Quota Tracking Tables
             # These are created by SQLAlchemy's create_all() since ai_models.py is imported
             # This migration is a no-op but marks version 6 as applied
+        ],
+        7: [
+            # Phase 2: Lead Quality Scoring and Rejection Tracking
+            # These tables are created by SQLAlchemy's create_all() since they're defined in db.py
+            # This migration is a no-op but marks version 7 as applied
         ],
     }
 
@@ -404,11 +460,27 @@ def _run_schema_migrations() -> None:
             )
 
 
+def _prepare_existing_schema_for_metadata_indexes() -> None:
+    """Add legacy columns referenced by metadata indexes before create_all.
+
+    SQLAlchemy can create indexes for an existing table before the additive
+    versioned migrations run. `place_id` is the one such Phase 1 column.
+    """
+    inspector = inspect(engine)
+    if "leads" not in inspector.get_table_names():
+        return
+    columns = {column["name"] for column in inspector.get_columns("leads")}
+    if "place_id" not in columns:
+        with engine.begin() as connection:
+            connection.execute(text("ALTER TABLE leads ADD COLUMN place_id VARCHAR(200) DEFAULT ''"))
+
+
 def initialize_database() -> None:
     """Register all application models, create missing tables, and migrate additively."""
     from backend import ai_models as _ai_models_module  # noqa: F401
     from backend import email_models as _email_models_module  # noqa: F401
     from backend import automation_models as _automation_models_module  # noqa: F401
 
+    _prepare_existing_schema_for_metadata_indexes()
     Base.metadata.create_all(engine)
     _run_schema_migrations()

@@ -38,11 +38,14 @@ from backend.db import (
     Campaign,
     IntelligenceReport,
     Lead,
+    LeadQualityScore,
     PipelineJob,
+    RejectedLead,
     ScrapeJob,
     Session,
     initialize_database,
 )
+from backend.admin_safety import admin_access_error, maintenance_operation
 from backend.runner import (
     AI_WORKERS,
     MAX_WORKERS,
@@ -167,18 +170,42 @@ def get_latest_job_by_campaign(s):
 
 @app.get("/", response_class=HTMLResponse)
 def home(request: Request):
+    from backend.ai_models import AIHealthCheck, AICostLog, AIRequestLog
+    from backend.email_models import EmailCampaign, EmailQueue, EmailSender
+
     with db() as s:
         cs = get_campaigns(s)
-        ls = get_leads(s)
+        ls = s.scalars(select(Lead).order_by(Lead.id.desc()).limit(8)).all()
         jobs = get_recent_jobs(s, limit=10)
         pipes = get_recent_pipelines(s, limit=5)
-        active_scrapes = sum(j.status in ("queued", "running") for j in jobs)
-        active_pipes = sum(p.status in ("queued", "running") for p in pipes)
+        active_scrapes = s.scalar(
+            select(func.count(ScrapeJob.id)).where(ScrapeJob.status.in_(("queued", "running")))
+        ) or 0
+        active_pipes = s.scalar(
+            select(func.count(PipelineJob.id)).where(PipelineJob.status.in_(("queued", "running")))
+        ) or 0
+        total_leads = s.scalar(select(func.count(Lead.id))) or 0
+        lead_status_counts = dict(s.execute(select(Lead.status, func.count(Lead.id)).group_by(Lead.status)).all())
+        queue_status_counts = dict(s.execute(select(EmailQueue.status, func.count(EmailQueue.id)).group_by(EmailQueue.status)).all())
+        rejected_count = s.scalar(select(func.count(RejectedLead.id))) or 0
+        duplicate_count = s.scalar(select(func.count(RejectedLead.id)).where(RejectedLead.rejection_category == "DUPLICATE")) or 0
+        failed_jobs = (s.scalar(select(func.count(ScrapeJob.id)).where(ScrapeJob.status == "failed")) or 0) + (s.scalar(select(func.count(PipelineJob.id)).where(PipelineJob.status == "failed")) or 0)
+        completed_jobs = (s.scalar(select(func.count(ScrapeJob.id)).where(ScrapeJob.status == "completed")) or 0) + (s.scalar(select(func.count(PipelineJob.id)).where(PipelineJob.status == "completed")) or 0)
+        ai_health = s.scalars(select(AIHealthCheck).order_by(AIHealthCheck.provider_name)).all()
+        ai_request_count = s.scalar(select(func.count(AIRequestLog.id))) or 0
+        ai_cost = s.scalar(select(func.sum(AICostLog.estimated_cost_usd))) or 0
+        senders = s.scalars(select(EmailSender).order_by(EmailSender.priority, EmailSender.id)).all()
+        active_email_campaigns = s.scalar(select(func.count(EmailCampaign.id)).where(EmailCampaign.status.in_(("running", "active")))) or 0
         stats = {
             "campaigns": len(cs),
-            "leads": len(ls),
-            "analysed": sum(bool(x.pain_points) for x in ls),
-            "drafts": sum(bool(x.email_body) for x in ls),
+            "leads": total_leads,
+            "analysed": sum(count for status, count in lead_status_counts.items() if status in ("ANALYZED", "QUALIFIED", "CONTACTED", "WON")),
+            "drafts": s.scalar(select(func.count(Lead.id)).where(Lead.email_body != "")) or 0,
+            "successful": sum(count for status, count in lead_status_counts.items() if status in ("QUALIFIED", "CONTACTED", "WON")),
+            "pending": sum(count for status, count in lead_status_counts.items() if status in ("NEW", "PENDING")),
+            "rejected": rejected_count,
+            "duplicates": duplicate_count,
+            "failed": lead_status_counts.get("FAILED", 0),
         }
         return page(
             request,
@@ -188,6 +215,17 @@ def home(request: Request):
             campaigns=cs,
             active_jobs=active_scrapes,
             active_pipelines=active_pipes,
+            operational={
+                "completed_jobs": completed_jobs,
+                "failed_jobs": failed_jobs,
+                "smtp_queue": queue_status_counts,
+                "smtp_failures": queue_status_counts.get("failed", 0),
+                "active_email_campaigns": active_email_campaigns,
+                "senders": senders,
+                "ai_health": ai_health,
+                "ai_requests": ai_request_count,
+                "ai_cost": float(ai_cost),
+            },
         )
 
 
@@ -217,6 +255,49 @@ def api_jobs():
             s.execute(select(Lead.campaign_id, func.count(Lead.id)).group_by(Lead.campaign_id)).all()
         )
         return {"jobs": payload, "active_count": active, "campaign_counts": counts, "max_workers": MAX_WORKERS}
+
+
+@app.get("/api/operations", response_class=JSONResponse)
+def api_operations():
+    """Return bounded, database-backed operational metrics without secrets."""
+    from backend.ai_models import AIHealthCheck, AICostLog, AIRequestLog
+    from backend.email_models import EmailCampaign, EmailQueue, EmailSender
+
+    with db() as s:
+        lead_statuses = dict(s.execute(select(Lead.status, func.count(Lead.id)).group_by(Lead.status)).all())
+        queue_statuses = dict(s.execute(select(EmailQueue.status, func.count(EmailQueue.id)).group_by(EmailQueue.status)).all())
+        scrape_statuses = dict(s.execute(select(ScrapeJob.status, func.count(ScrapeJob.id)).group_by(ScrapeJob.status)).all())
+        pipeline_statuses = dict(s.execute(select(PipelineJob.status, func.count(PipelineJob.id)).group_by(PipelineJob.status)).all())
+        health = s.scalars(select(AIHealthCheck).order_by(AIHealthCheck.provider_name)).all()
+        senders = s.scalars(select(EmailSender).order_by(EmailSender.priority, EmailSender.id)).all()
+        return {
+            "leads": {
+                "total": sum(lead_statuses.values()),
+                "processed": sum(count for status, count in lead_statuses.items() if status in ("ANALYZED", "QUALIFIED", "CONTACTED", "WON")),
+                "successful": sum(count for status, count in lead_statuses.items() if status in ("QUALIFIED", "CONTACTED", "WON")),
+                "pending": sum(count for status, count in lead_statuses.items() if status in ("NEW", "PENDING")),
+                "failed": lead_statuses.get("FAILED", 0),
+                "rejected": s.scalar(select(func.count(RejectedLead.id))) or 0,
+                "duplicates": s.scalar(select(func.count(RejectedLead.id)).where(RejectedLead.rejection_category == "DUPLICATE")) or 0,
+            },
+            "jobs": {
+                "scrape": scrape_statuses,
+                "pipeline": pipeline_statuses,
+                "completed": scrape_statuses.get("completed", 0) + pipeline_statuses.get("completed", 0),
+                "failed": scrape_statuses.get("failed", 0) + pipeline_statuses.get("failed", 0),
+            },
+            "smtp": {
+                "queue": queue_statuses,
+                "failures": queue_statuses.get("failed", 0),
+                "active_campaigns": s.scalar(select(func.count(EmailCampaign.id)).where(EmailCampaign.status.in_(("running", "active")))) or 0,
+                "senders": [{"email": sender.sender_email, "health": sender.health_status, "sent": sender.total_sent, "failed": sender.total_failed} for sender in senders],
+            },
+            "ai": {
+                "health": [{"provider": item.provider_name, "status": item.health_status, "success_rate": item.success_rate, "checked_at": item.last_check_at.isoformat() if item.last_check_at else None} for item in health],
+                "requests": s.scalar(select(func.count(AIRequestLog.id))) or 0,
+                "estimated_cost_usd": float(s.scalar(select(func.sum(AICostLog.estimated_cost_usd))) or 0),
+            },
+        }
 
 
 def _pipeline_remaining(p: PipelineJob) -> int:
@@ -390,7 +471,11 @@ def run_single_campaign(cid: int, target_count: int = Form(20), query: str = For
 
 
 @app.post("/campaigns/{cid}/delete")
-def delete_campaign(cid: int):
+def delete_campaign(cid: int, request: Request, confirm: bool = Form(False)):
+    if denied := admin_access_error(request):
+        return denied
+    if not confirm:
+        return redirect_with("/campaigns", error="Confirm campaign deletion first.")
     with db() as s:
         c = s.get(Campaign, cid)
         if not c:
@@ -483,9 +568,23 @@ async def scrape_multiple(request: Request):
     return redirect_with(redirect_to, error=" ".join(parts) or "No jobs started.")
 
 
+def _get_quality_category(score: int) -> str:
+    """Categorize quality score (0-100)."""
+    if score >= 80:
+        return "High Quality"
+    elif score >= 60:
+        return "Good"
+    elif score >= 40:
+        return "Average"
+    else:
+        return "Low Quality"
+
+
 @app.get("/leads", response_class=HTMLResponse)
-def lead_page(request: Request, q: str = "", campaign_id: int = 0):
+def lead_page(request: Request, q: str = "", campaign_id: int = 0, page_num: int = 1, page_size: int = 50):
     q = q.strip()
+    page_num = max(1, page_num)
+    page_size = max(1, min(page_size, 100))
     with db() as s:
         query = select(Lead).order_by(Lead.id.desc())
         if campaign_id:
@@ -501,18 +600,115 @@ def lead_page(request: Request, q: str = "", campaign_id: int = 0):
                     Lead.address.ilike(like),
                 )
             )
+        total_leads = s.scalar(select(func.count()).select_from(query.order_by(None).subquery())) or 0
+        leads = s.scalars(query.limit(page_size).offset((page_num - 1) * page_size)).all()
+        
+        # Join quality scores to leads
+        quality_scores = {}
+        if leads:
+            scores = s.scalars(
+                select(LeadQualityScore).where(LeadQualityScore.lead_id.in_([lead.id for lead in leads]))
+            ).all()
+            score_by_lead = {score.lead_id: score for score in scores}
+            for lead in leads:
+                qs = score_by_lead.get(lead.id)
+                if qs:
+                    quality_scores[lead.id] = {
+                        "overall_score": qs.overall_score,
+                        "category": _get_quality_category(qs.overall_score),
+                        "contact_validity": qs.contact_validity_score,
+                        "business_relevance": qs.business_relevance_score,
+                        "website_info": qs.website_info_score,
+                        "service_opportunity": qs.service_opportunity_score,
+                        "data_completeness": qs.data_completeness_score,
+                        "notes": qs.scoring_notes,
+                    }
+                else:
+                    quality_scores[lead.id] = None
+        
         pipes = get_recent_pipelines(s, limit=5)
         active_pipelines = sum(p.status in ("queued", "running") for p in pipes)
         return page(
             request,
             "leads.html",
-            leads=s.scalars(query).all(),
+            leads=leads,
+            quality_scores=quality_scores,
             campaigns=get_campaigns(s),
             q=q,
             campaign_id=campaign_id,
             pipelines=pipes,
             active_pipelines=active_pipelines,
+            total_leads=total_leads,
+            page_num=page_num,
+            page_size=page_size,
+            total_pages=max(1, (total_leads + page_size - 1) // page_size),
         )
+
+
+@app.get("/leads/{lid}", response_class=HTMLResponse)
+def lead_detail(request: Request, lid: int):
+    """Display lead detail view with quality score breakdown."""
+    with db() as s:
+        lead = s.get(Lead, lid)
+        if not lead:
+            return redirect_with("/leads", error="Lead not found.")
+        
+        # Force load relationships before closing session
+        campaign_name = lead.campaign.name if lead.campaign else "Unknown"
+        
+        # Get quality score
+        qs = s.scalar(select(LeadQualityScore).where(LeadQualityScore.lead_id == lid))
+        quality_score = None
+        if qs:
+            quality_score = {
+                "overall_score": qs.overall_score,
+                "category": _get_quality_category(qs.overall_score),
+                "contact_validity": qs.contact_validity_score,
+                "business_relevance": qs.business_relevance_score,
+                "website_info": qs.website_info_score,
+                "service_opportunity": qs.service_opportunity_score,
+                "data_completeness": qs.data_completeness_score,
+                "notes": qs.scoring_notes,
+            }
+        
+        # Get intelligence report if available
+        report = s.scalar(select(IntelligenceReport).where(IntelligenceReport.lead_id == lid))
+        
+        # Get rejection reason if applicable
+        rejection = s.scalar(select(RejectedLead).where(RejectedLead.duplicate_of_lead_id == lid))
+        
+        campaigns = get_campaigns(s)
+        
+        # Create a dict copy to avoid detached instance errors
+        lead_dict = {
+            "id": lead.id,
+            "business_name": lead.business_name,
+            "category": lead.category,
+            "email": lead.email,
+            "phone": lead.phone,
+            "website": lead.website,
+            "address": lead.address,
+            "rating": lead.rating,
+            "reviews": lead.reviews,
+            "status": lead.status,
+            "score": lead.score,
+            "pain_points": lead.pain_points,
+            "recommendations": lead.recommendations,
+            "subject": lead.subject,
+            "email_body": lead.email_body,
+            "campaign_name": campaign_name,
+        }
+        
+    return page(
+        request,
+        "lead_detail.html",
+        title=lead.business_name,
+        lead=lead_dict,
+        quality_score=quality_score,
+        report=report,
+        rejection=rejection,
+        campaigns=campaigns,
+    )
 
 
 @app.post("/leads/{lid}/update")
@@ -529,7 +725,11 @@ def update_lead(lid: int, status: str = Form(...), q: str = Form(""), campaign_i
 
 
 @app.post("/leads/{lid}/delete")
-def delete_lead(lid: int, q: str = Form(""), campaign_id: int = Form(0)):
+def delete_lead(lid: int, request: Request, confirm: bool = Form(False), q: str = Form(""), campaign_id: int = Form(0)):
+    if denied := admin_access_error(request):
+        return denied
+    if not confirm:
+        return redirect_with("/leads", error="Confirm lead deletion first.", q=q, campaign_id=campaign_id)
     with db() as s:
         x = s.get(Lead, lid)
         if x:
@@ -1725,6 +1925,118 @@ def api_email_queue_status(campaign_id: int = 0):
     
     status = get_campaign_queue_status(campaign_id)
     return status
+
+
+# ---- PHASE 2: LEAD SCORE BACKFILL ENDPOINTS ----
+
+@app.get("/admin/backfill-status", response_class=JSONResponse)
+def admin_backfill_status(request: Request):
+    if denied := admin_access_error(request):
+        return denied
+    """Get current backfill status without running the backfill."""
+    from backend.services_tracking.lead_score_backfill import get_backfill_status
+    
+    return get_backfill_status()
+
+
+@app.post("/admin/backfill-lead-scores", response_class=JSONResponse)
+def admin_backfill_lead_scores(request: Request, batch_size: int = 100, max_batches: int | None = None):
+    """
+    Manually trigger lead score backfill for existing leads.
+    
+    Query params:
+    - batch_size: number of leads per batch (default 100)
+    - max_batches: maximum batches to process (default None = all)
+    
+    Returns progress statistics.
+    """
+    if denied := admin_access_error(request):
+        return denied
+    from backend.services_tracking.lead_score_backfill import backfill_lead_scores
+    
+    try:
+        batch_size = max(1, min(batch_size, 1000))  # Clamp between 1 and 1000
+        progress = backfill_lead_scores(
+            batch_size=batch_size,
+            max_batches=max_batches,
+            skip_existing=True,
+        )
+        return progress.to_dict()
+    except Exception as e:
+        return JSONResponse(
+            {"error": str(e), "status": "failed"},
+            status_code=500,
+        )
+
+
+@app.get("/admin/backfill-verify", response_class=JSONResponse)
+def admin_backfill_verify(request: Request):
+    if denied := admin_access_error(request):
+        return denied
+    """Verify that all qualified leads now have quality scores."""
+    from backend.services_tracking.lead_score_backfill import verify_backfill_coverage
+    
+    result = verify_backfill_coverage()
+    return result
+
+
+@app.post("/admin/backfill-cleanup-duplicates", response_class=JSONResponse)
+def admin_backfill_cleanup_duplicates(request: Request, dry_run: bool = True, confirm: bool = False):
+    """Identify and clean up any duplicate quality score records."""
+    if denied := admin_access_error(request):
+        return denied
+    from backend.services_tracking.lead_score_backfill import cleanup_duplicate_scores
+
+    if not dry_run and not confirm:
+        return JSONResponse({"success": False, "error": "Explicit confirm=true is required for destructive cleanup."}, status_code=400)
+    
+    try:
+        with maintenance_operation():
+            result = cleanup_duplicate_scores(dry_run=dry_run)
+        return {"success": True, **result}
+    except RuntimeError as e:
+        return JSONResponse({"success": False, "error": str(e)}, status_code=409)
+    except Exception as e:
+        return JSONResponse(
+            {"success": False, "error": str(e)},
+            status_code=500,
+        )
+
+
+@app.get("/admin/backups", response_class=JSONResponse)
+def admin_backup_status(request: Request):
+    if denied := admin_access_error(request):
+        return denied
+    from backend.backup import backup_status
+    from backend.db import engine
+    return backup_status(engine, BASE_DIR / "data" / "backups")
+
+
+@app.post("/admin/backups", response_class=JSONResponse)
+def admin_create_backup(request: Request):
+    if denied := admin_access_error(request):
+        return denied
+    from backend.backup import create_sqlite_backup
+    from backend.db import engine
+    try:
+        with maintenance_operation():
+            return create_sqlite_backup(engine, BASE_DIR / "data" / "backups")
+    except RuntimeError as exc:
+        return JSONResponse({"created": False, "error": str(exc)}, status_code=409)
+    except (ValueError, FileNotFoundError) as exc:
+        return JSONResponse({"created": False, "error": str(exc)}, status_code=400)
+
+
+@app.get("/admin/backups/verify", response_class=JSONResponse)
+def admin_verify_backup(request: Request, name: str):
+    if denied := admin_access_error(request):
+        return denied
+    from backend.backup import verify_sqlite_backup
+    backup_dir = (BASE_DIR / "data" / "backups").resolve()
+    candidate = (backup_dir / Path(name).name).resolve()
+    if candidate.parent != backup_dir:
+        return JSONResponse({"valid": False, "error": "Invalid backup name."}, status_code=400)
+    return verify_sqlite_backup(candidate)
 
 
 @app.get("/api/email/quota-pauses", response_class=JSONResponse)

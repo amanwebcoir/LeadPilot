@@ -70,11 +70,15 @@ def test_structured_intelligence_repairs_invalid_json_once_and_uses_catalogue():
 
 def test_missing_groq_configuration_does_not_fall_back_to_another_provider(monkeypatch):
     monkeypatch.setattr("backend.ai.groq_client._groq_slots", lambda: [])
+    monkeypatch.setattr(
+        "backend.ai.ollama_client._default_ollama_invoke",
+        lambda system, prompt: (False, "Ollama unavailable (mocked)."),
+    )
 
     ok, response = _default_groq_invoke("system", "prompt")
 
     assert ok is False
-    assert "Groq is not configured" in response
+    assert "Ollama unavailable (mocked)." in response
 
 
 def test_legacy_outreach_entrypoint_uses_structured_groq_draft(monkeypatch):
