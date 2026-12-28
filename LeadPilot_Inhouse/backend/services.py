@@ -736,7 +736,8 @@ def audit_site(url: str, business_name: str = "", category: str = "") -> dict:
         if missing_alt == 0 and len(imgs) > 0:
             score_base += 5
 
-        from backend.ai.groq_client import analyze_lead_intelligence, get_groq_model_name
+        from backend.ai.groq_client import analyze_lead_intelligence
+        from backend.ai.service import consume_structured_usage
 
         ai_ok, intelligence, ai_text = analyze_lead_intelligence(
             business_name=business_name or target,
@@ -744,6 +745,7 @@ def audit_site(url: str, business_name: str = "", category: str = "") -> dict:
             website=r.url,
             facts=facts,
         )
+        structured_usage = consume_structured_usage()
 
         if ai_ok and intelligence is not None:
             parsed = {
@@ -760,7 +762,10 @@ def audit_site(url: str, business_name: str = "", category: str = "") -> dict:
                 raw_report += f"\n\nPAIN POINTS\n{parsed['pain_points']}"
             if parsed["outreach_suggestions"]:
                 raw_report += f"\n\nOUTREACH SUGGESTIONS\n{parsed['outreach_suggestions']}"
-            actual_model_used = f"groq/{get_groq_model_name()}"
+            if structured_usage:
+                actual_model_used = f"{structured_usage.provider}/{structured_usage.model_id}"
+            else:
+                actual_model_used = ""
         else:
             parsed = {
                 "insights": "",

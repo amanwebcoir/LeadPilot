@@ -2323,3 +2323,6 @@ async def shutdown_email_worker():
     from backend.services_tracking.background_scheduler import stop_tracking_workers
 
     stop_tracking_workers()
+    from backend.ai.service import close_reused_llm_clients
+
+    close_reused_llm_clients()

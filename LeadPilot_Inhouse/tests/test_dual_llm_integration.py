@@ -180,6 +180,35 @@ class TestOllamaAvailability:
             available = _is_ollama_available()
             assert available is False
 
+    def test_ollama_health_status_distinguishes_model_not_found(self):
+        from backend.ai.ollama_client import get_ollama_health_status
+
+        response = MagicMock()
+        response.status_code = 200
+        response.json.return_value = {"data": [{"id": "other-model"}]}
+        with patch("httpx.Client") as client_factory:
+            client_factory.return_value.__enter__.return_value.get.return_value = response
+            status = get_ollama_health_status(force=True)
+
+        assert status.available is True
+        assert status.model_available is False
+        assert status.error_category == "model_not_found"
+
+    def test_ollama_health_status_caches_server_and_model_result(self):
+        from backend.ai.ollama_client import get_ollama_health_status
+
+        response = MagicMock()
+        response.status_code = 200
+        response.json.return_value = {"data": [{"id": "gemma4:e4b"}]}
+        with patch("httpx.Client") as client_factory:
+            client_factory.return_value.__enter__.return_value.get.return_value = response
+            first = get_ollama_health_status(force=True)
+            second = get_ollama_health_status()
+
+        assert first.available is True
+        assert second.available is True
+        assert client_factory.return_value.__enter__.return_value.get.call_count == 1
+
     def test_ollama_available_returns_bool(self):
         """Ollama availability check should return boolean."""
         result = _is_ollama_available()

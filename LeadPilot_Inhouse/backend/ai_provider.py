@@ -12,6 +12,7 @@ Provides:
 """
 
 import json
+import hashlib
 import logging
 import os
 import random
@@ -69,6 +70,9 @@ RATE_LIMIT_COOLDOWN_MIN = 15.0
 AUTH_COOLDOWN_MIN = 60.0
 REQUEST_TIMEOUT = 60          # seconds for the OpenAI client
 _MIN_PROVIDER_GAP_SEC = 1.0   # minimum gap between calls to the same provider
+_OPENAI_CLIENT_CACHE_LIMIT = 8
+_openai_client_lock = threading.Lock()
+_openai_clients: dict[tuple, object] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -600,6 +604,53 @@ def log_direct_provider_result(provider_name: str, model_id: str, success: bool,
 # Single-slot API call (one provider / key / model combination)
 # ---------------------------------------------------------------------------
 
+def _cached_openai_client(api_key: str, base_url: str):
+    """Reuse bounded OpenAI-compatible clients without caching raw credentials."""
+    from openai import OpenAI
+
+    key_fingerprint = hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()[:16]
+    cache_key = ("openai", base_url, key_fingerprint)
+    with _openai_client_lock:
+        existing = _openai_clients.get(cache_key)
+    if existing is not None:
+        return existing
+
+    client = OpenAI(
+        api_key=api_key,
+        base_url=base_url,
+        timeout=REQUEST_TIMEOUT,
+        max_retries=0,
+    )
+    stale: list[object] = []
+    with _openai_client_lock:
+        _openai_clients[cache_key] = client
+        while len(_openai_clients) > _OPENAI_CLIENT_CACHE_LIMIT:
+            oldest = next(iter(_openai_clients))
+            stale.append(_openai_clients.pop(oldest))
+    for old in stale:
+        closer = getattr(old, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                logger.debug("Provider client close failed.", exc_info=True)
+    return client
+
+
+def close_provider_clients() -> None:
+    """Close cached OpenAI-compatible provider manager clients."""
+    with _openai_client_lock:
+        clients = list(_openai_clients.values())
+        _openai_clients.clear()
+    for client in clients:
+        closer = getattr(client, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                logger.debug("Provider client close failed.", exc_info=True)
+
+
 def _attempt_request(
     prompt: str,
     system: str,
@@ -611,14 +662,27 @@ def _attempt_request(
     Returns (success, content_or_error_message, error_category).
     Never raises.
     """
+    semaphore = None
+    semaphore_acquired = False
     try:
-        from openai import OpenAI
-
-        client = OpenAI(
-            api_key=slot["plain_key"],
-            base_url=slot["base_url"],
-            timeout=REQUEST_TIMEOUT,
+        api_key = slot["plain_key"] or (
+            "ollama" if slot.get("provider_name") == "ollama" else ""
         )
+        client = _cached_openai_client(api_key, slot["base_url"])
+        if slot.get("provider_name") == "ollama":
+            from backend.ai.ollama_client import _get_ollama_semaphore
+
+            semaphore = _get_ollama_semaphore()
+            try:
+                acquisition_timeout = max(
+                    0.1,
+                    float(os.getenv("OLLAMA_ACQUIRE_TIMEOUT_SECONDS", "30").strip()),
+                )
+            except (TypeError, ValueError):
+                acquisition_timeout = 30.0
+            if not semaphore.acquire(timeout=acquisition_timeout):
+                return False, "Ollama local inference concurrency limit was reached.", "concurrency_timeout"
+            semaphore_acquired = True
         resp = client.chat.completions.create(
             model=slot["model_id"],
             messages=[
@@ -641,6 +705,9 @@ def _attempt_request(
         if api_key:
             message = message.replace(api_key, "[REDACTED]")
         return False, message, category
+    finally:
+        if semaphore is not None and semaphore_acquired:
+            semaphore.release()
 
 
 # ---------------------------------------------------------------------------
