@@ -169,6 +169,7 @@ class PipelineJob(Base):
     current_lead: Mapped[str] = mapped_column(String(220), default="")
     lead_ids_json: Mapped[str] = mapped_column(Text, default="[]")
     completed_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    failed_ids_json: Mapped[str] = mapped_column(Text, default="[]")
     error: Mapped[str] = mapped_column(Text, default="")
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     claim_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -334,6 +335,14 @@ def _run_schema_migrations() -> None:
             # Phase 2: Lead Quality Scoring and Rejection Tracking
             # These tables are created by SQLAlchemy's create_all() since they're defined in db.py
             # This migration is a no-op but marks version 7 as applied
+        ],
+        8: [
+            # Failed pipeline lead tracking for reliable resume
+            (
+                "pipeline_jobs",
+                "failed_ids_json",
+                "ALTER TABLE pipeline_jobs ADD COLUMN failed_ids_json TEXT DEFAULT '[]'",
+            ),
         ],
     }
 

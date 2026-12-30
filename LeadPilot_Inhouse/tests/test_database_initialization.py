@@ -122,7 +122,7 @@ assert {'claimed_from_status', 'send_started_at', 'quota_deferred_from_status'} 
 assert {'sender_key', 'is_paused', 'resumed_at'} <= pause_columns
 assert 'smtp_quota_pauses' in tables
 assert row == (7, 'Existing campaign', 'paused')
-assert versions == [1, 2, 3, 4, 5, 6, 7]
+assert versions == [1, 2, 3, 4, 5, 6, 7, 8]
 """,
             ],
             cwd=PROJECT_ROOT,
@@ -144,7 +144,7 @@ assert versions == [1, 2, 3, 4, 5, 6, 7]
         finally:
             connection.close()
         assert row == (7, "Existing campaign", "paused", 4, 2)
-        assert migration_versions == [(1,), (2,), (3,), (4,), (5,), (6,), (7,)]
+        assert migration_versions == [(1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,)]
 
 
 def test_duplicate_queue_migration_fails_without_deleting_existing_rows():

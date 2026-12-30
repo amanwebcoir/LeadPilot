@@ -120,6 +120,17 @@
 <div id="toast" style="position:fixed;bottom:24px;right:24px;padding:12px 18px;border-radius:8px;font-size:12px;font-weight:600;display:none;z-index:999"></div>
 
 <script>
+// ---- Utility: HTML escape for safe innerHTML insertion ------------------
+function escapeHtml(str) {
+  if (str === null || str === undefined) return '';
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#039;');
+}
+
 let selectedCampaignId = null;
 let currentStats = null;
 
@@ -298,19 +309,19 @@ async function loadEmailLogs() {
           </tr>
           ${logs.map(log => `
             <tr>
-              <td><small>${log.recipient}</small></td>
-              <td><small>${log.subject}</small></td>
+              <td><small>${escapeHtml(log.recipient)}</small></td>
+              <td><small>${escapeHtml(log.subject)}</small></td>
               <td>
                 <span class="pill ${
                   log.status === 'sent' ? 'status-completed' :
                   log.status === 'failed' ? 'status-error' :
                   'status-idle'
                 }">
-                  ${log.status.toUpperCase()}
+                  ${escapeHtml(log.status.toUpperCase())}
                 </span>
               </td>
               <td><small>${log.sent_at ? new Date(log.sent_at).toLocaleString() : '—'}</small></td>
-              <td><small style="color:#c64b4b">${log.error || '—'}</small></td>
+              <td><small style="color:#c64b4b">${escapeHtml(log.error || '—')}</small></td>
             </tr>
           `).join('')}
         </table>
@@ -322,9 +333,9 @@ async function loadEmailLogs() {
             <tr><th>RECIPIENT</th><th>STATUS</th><th>ATTEMPTS</th><th>ACTION</th></tr>
             ${queueItems.map(item => `
               <tr>
-                <td><small>${item.recipient}</small></td>
-                <td><span class="pill ${item.status === 'failed' ? 'status-error' : 'status-idle'}">${item.status.toUpperCase()}</span></td>
-                <td><small>${item.attempt_count}</small></td>
+                <td><small>${escapeHtml(item.recipient)}</small></td>
+                <td><span class="pill ${item.status === 'failed' ? 'status-error' : 'status-idle'}">${escapeHtml(item.status.toUpperCase())}</span></td>
+                <td><small>${escapeHtml(item.attempt_count)}</small></td>
                 <td>
                   ${item.status === 'failed'
                     ? `<button class="smallbtn secondary" onclick="retryQueueItem(${item.id})">Retry</button>`

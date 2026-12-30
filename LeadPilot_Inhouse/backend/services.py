@@ -736,7 +736,7 @@ def audit_site(url: str, business_name: str = "", category: str = "") -> dict:
         if missing_alt == 0 and len(imgs) > 0:
             score_base += 5
 
-        from backend.ai.groq_client import analyze_lead_intelligence
+        from backend.ai.groq_client import analyze_lead_intelligence, get_groq_model_name
         from backend.ai.service import consume_structured_usage
 
         ai_ok, intelligence, ai_text = analyze_lead_intelligence(
@@ -765,7 +765,9 @@ def audit_site(url: str, business_name: str = "", category: str = "") -> dict:
             if structured_usage:
                 actual_model_used = f"{structured_usage.provider}/{structured_usage.model_id}"
             else:
-                actual_model_used = ""
+                # Fallback: use groq client's model name when structured usage isn't available
+                model_name = get_groq_model_name()
+                actual_model_used = f"groq/{model_name}" if model_name else ""
         else:
             parsed = {
                 "insights": "",

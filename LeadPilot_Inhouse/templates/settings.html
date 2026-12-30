@@ -450,6 +450,17 @@ OLLAMA_API_KEY=your_key_if_required
 <div id="toast" style="position:fixed;bottom:24px;right:24px;padding:12px 18px;border-radius:8px;font-size:12px;font-weight:600;display:none;z-index:999"></div>
 
 <script>
+// ---- Utility: HTML escape for safe innerHTML insertion ------------------
+function escapeHtml(str) {
+  if (str === null || str === undefined) return '';
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#039;');
+}
+
 // ---- Utility: show toast ------------------------------------------------
 function showToast(msg, ok) {
   const t = document.getElementById('toast');
@@ -596,17 +607,17 @@ async function refreshChain() {
           <tr><th>#</th><th>PROVIDER</th><th>CONFIG SOURCE</th><th>MODEL</th><th>CAPABILITIES</th></tr>
           ${chain.map(s => `
             <tr>
-              <td><b>${s.step}</b></td>
-              <td>${s.display_name}</td>
-              <td><code>${s.source === 'environment' ? '.env' : 'Settings'}</code></td>
-              <td><code style="font-size:11px">${s.model_id}</code></td>
-              <td>${(s.capabilities || []).map(c => `<span class="pill" style="margin:1px">${c}</span>`).join('')}</td>
+              <td><b>${escapeHtml(s.step)}</b></td>
+              <td>${escapeHtml(s.display_name)}</td>
+              <td><code>${escapeHtml(s.source === 'environment' ? '.env' : 'Settings')}</code></td>
+              <td><code style="font-size:11px">${escapeHtml(s.model_id)}</code></td>
+              <td>${(s.capabilities || []).map(c => `<span class="pill" style="margin:1px">${escapeHtml(c)}</span>`).join('')}</td>
             </tr>
           `).join('')}
         </table>
       </div>`;
   } catch (e) {
-    list.innerHTML = `<div class="empty">Failed to load chain: ${e}</div>`;
+    list.innerHTML = `<div class="empty">Failed to load chain: ${escapeHtml(e)}</div>`;
   }
 }
 
@@ -648,9 +659,9 @@ async function loadSmtpSenders() {
             <th>ACTIONS</th>
           </tr>
           ${senders.map(s => `
-            <tr id="sender-${s.id}">
-              <td><b>${s.sender_email}</b></td>
-              <td><code style="font-size:11px">${s.smtp_host}:${s.smtp_port}</code></td>
+            <tr id="sender-${escapeHtml(s.id)}">
+              <td><b>${escapeHtml(s.sender_email)}</b></td>
+              <td><code style="font-size:11px">${escapeHtml(s.smtp_host)}:${escapeHtml(s.smtp_port)}</code></td>
               <td>
                 <span class="pill ${s.production_active ? 'status-completed' : 'status-idle'}">
                   ${s.production_active ? 'ACTIVE' : 'INACTIVE'}
@@ -662,11 +673,11 @@ async function loadSmtpSenders() {
                   s.health_status === 'warning' ? 'status-paused' :
                   'status-idle'
                 }">
-                  ${s.health_status.toUpperCase()}
+                  ${escapeHtml(s.health_status.toUpperCase())}
                 </span>
               </td>
-              <td><small>${s.total_sent} sent / ${s.total_failed} failed</small></td>
-              <td><small>${s.hourly_limit}/h · ${s.daily_limit}/d</small></td>
+              <td><small>${escapeHtml(s.total_sent)} sent / ${escapeHtml(s.total_failed)} failed</small></td>
+              <td><small>${escapeHtml(s.hourly_limit)}/h · ${escapeHtml(s.daily_limit)}/d</small></td>
               <td class="rowactions">
                 <button class="smallbtn secondary" onclick="testSender(${s.id}, this)">Test</button>
                 <button class="smallbtn secondary" onclick="toggleSenderActive(${s.id}, ${s.production_active}, this)">
@@ -679,7 +690,7 @@ async function loadSmtpSenders() {
         </table>
       </div>`;
   } catch (e) {
-    list.innerHTML = `<div class="empty">Error loading SMTP accounts: ${e}</div>`;
+    list.innerHTML = `<div class="empty">Error loading SMTP accounts: ${escapeHtml(e)}</div>`;
   }
 }
 

@@ -270,6 +270,53 @@ def process_due_followups(
                 row.status = "awaiting_approval"
                 summary["awaiting_approval"] += 1
             else:
+                # Auto-approve: create EmailQueue item for the follow-up
+                from backend.email_models import EmailQueue as EmailQueueModel
+
+                # Get or create email campaign for this lead
+                email_campaign_id = row.campaign_id
+                if not email_campaign_id and lead.campaign_id:
+                    existing = s.scalar(
+                        select(EmailCampaign.id).where(
+                            EmailCampaign.source_campaign_id == lead.campaign_id
+                        )
+                    )
+                    if not existing:
+                        from backend.db import Campaign
+                        campaign = s.get(Campaign, lead.campaign_id)
+                        new_campaign = EmailCampaign(
+                            name=f"{campaign.name if campaign else 'Lead'} - Follow-ups",
+                            source_campaign_id=lead.campaign_id,
+                            status="active",
+                        )
+                        s.add(new_campaign)
+                        s.flush()
+                        existing = new_campaign.id
+                    email_campaign_id = existing
+
+                if email_campaign_id:
+                    # Check for existing queue item
+                    existing_queue = s.scalar(
+                        select(EmailQueueModel.id).where(
+                            EmailQueueModel.lead_id == lead.id,
+                            EmailQueueModel.campaign_id == email_campaign_id,
+                            EmailQueueModel.status.in_(["pending", "processing", "retry_scheduled"]),
+                        )
+                    )
+                    if not existing_queue:
+                        queue_item = EmailQueueModel(
+                            campaign_id=email_campaign_id,
+                            lead_id=lead.id,
+                            recipient_email=lead.email,
+                            subject=row.subject or f"Following up: {lead.business_name}",
+                            body=row.body,
+                            status="pending",
+                            attempt_count=0,
+                            max_attempts=5,
+                        )
+                        s.add(queue_item)
+                    row.status = "sent"
+                    row.cancelled_reason = "Queued for delivery"
                 summary["ready_to_send"] += 1
 
         s.commit()

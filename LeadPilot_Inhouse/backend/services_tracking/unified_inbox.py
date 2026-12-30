@@ -493,13 +493,80 @@ def get_thread_conversation(thread_id: int) -> dict | None:
 
 
 def approve_followup(followup_id: int) -> tuple[bool, str]:
-    """Approve a manually-held AI follow-up so it can be queued."""
+    """Approve a manually-held AI follow-up and queue it for delivery."""
+    from backend.email_models import EmailCampaign, EmailQueue
+    from backend.db import Lead
+
     with Session() as s:
         row = s.get(FollowUpSchedule, followup_id)
         if not row:
             return False, "Follow-up not found."
         if row.status != "awaiting_approval":
             return False, f"Follow-up is {row.status} and cannot be approved."
-        row.status = "scheduled"
+
+        lead = s.get(Lead, row.lead_id)
+        if not lead or not lead.email:
+            row.status = "cancelled"
+            row.cancelled_reason = "Lead missing or has no email"
+            s.commit()
+            return False, "Lead not found or has no email."
+
+        # Get or create email campaign for this lead's campaign
+        email_campaign_id = row.campaign_id
+        if not email_campaign_id and lead.campaign_id:
+            existing = s.scalar(
+                select(EmailCampaign.id).where(
+                    EmailCampaign.source_campaign_id == lead.campaign_id
+                )
+            )
+            if existing:
+                email_campaign_id = existing
+            else:
+                # Create new email campaign
+                from backend.db import Campaign
+                campaign = s.get(Campaign, lead.campaign_id)
+                new_campaign = EmailCampaign(
+                    name=f"{campaign.name if campaign else 'Lead'} - Follow-ups",
+                    source_campaign_id=lead.campaign_id,
+                    status="active",
+                )
+                s.add(new_campaign)
+                s.flush()
+                email_campaign_id = new_campaign.id
+
+        if not email_campaign_id:
+            row.status = "cancelled"
+            row.cancelled_reason = "No email campaign available"
+            s.commit()
+            return False, "No email campaign available."
+
+        # Check for existing queue item for this lead
+        existing_queue = s.scalar(
+            select(EmailQueue.id).where(
+                EmailQueue.lead_id == lead.id,
+                EmailQueue.campaign_id == email_campaign_id,
+                EmailQueue.status.in_(["pending", "processing", "retry_scheduled"]),
+            )
+        )
+        if existing_queue:
+            row.status = "sent"
+            row.cancelled_reason = "Already queued"
+            s.commit()
+            return True, f"Follow-up #{followup_id} - already queued."
+
+        # Create EmailQueue item for the approved follow-up
+        queue_item = EmailQueue(
+            campaign_id=email_campaign_id,
+            lead_id=lead.id,
+            recipient_email=lead.email,
+            subject=row.subject or f"Following up: {lead.business_name}",
+            body=row.body,
+            status="pending",
+            attempt_count=0,
+            max_attempts=5,
+        )
+        s.add(queue_item)
+        row.status = "sent"
+        row.cancelled_reason = "Queued for delivery"
         s.commit()
-        return True, f"Follow-up #{followup_id} approved and scheduled."
+        return True, f"Follow-up #{followup_id} approved and queued for delivery."

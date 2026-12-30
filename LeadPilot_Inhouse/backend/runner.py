@@ -548,8 +548,10 @@ def _execute_pipeline_job(job_id: int) -> None:
             mode = job.mode
             all_ids = _load_id_list(job.lead_ids_json)
             completed_ids = _load_id_list(job.completed_ids_json)
+            failed_ids = _load_id_list(job.failed_ids_json or "[]")
             done_set = set(completed_ids)
-            remaining = [lid for lid in all_ids if lid not in done_set]
+            failed_set = set(failed_ids)
+            remaining = [lid for lid in all_ids if lid not in done_set and lid not in failed_set]
             done = len(completed_ids)
             succeeded = job.success_count
             failed = job.failed_count
@@ -606,10 +608,11 @@ def _execute_pipeline_job(job_id: int) -> None:
                         ok, lead_name, err = False, f"Lead #{lid}", str(e)
 
                     done += 1
-                    completed_ids.append(lid)
                     if ok:
+                        completed_ids.append(lid)
                         succeeded += 1
                     else:
+                        failed_ids.append(lid)
                         failed += 1
                         if err:
                             last_err = f"{lead_name}: {err}"
@@ -622,6 +625,7 @@ def _execute_pipeline_job(job_id: int) -> None:
                                 job.success_count = succeeded
                                 job.failed_count = failed
                                 job.completed_ids_json = json.dumps(completed_ids)
+                                job.failed_ids_json = json.dumps(failed_ids)
                                 job.claimed_at = _utcnow()
                                 if last_err:
                                     job.error = last_err[:500]
@@ -636,6 +640,7 @@ def _execute_pipeline_job(job_id: int) -> None:
                     job.success_count = succeeded
                     job.failed_count = failed
                     job.completed_ids_json = json.dumps(completed_ids)
+                    job.failed_ids_json = json.dumps(failed_ids)
                     job.current_lead = ""
                     if last_err:
                         job.error = last_err[:500]
@@ -691,6 +696,7 @@ def launch_pipeline_job(lead_ids: list[int], mode: str, campaign_id: int | None 
                 total_count=len(valid_ids),
                 lead_ids_json=json.dumps(valid_ids),
                 completed_ids_json="[]",
+                failed_ids_json="[]",
             )
             s.add(job)
             s.commit()
@@ -742,7 +748,9 @@ def resume_pipeline_job(job_id: int) -> tuple[bool, str]:
             if not job:
                 return False, "Pipeline job not found."
             all_ids = _load_id_list(job.lead_ids_json)
-            done_ids = set(_load_id_list(job.completed_ids_json))
+            completed_ids = set(_load_id_list(job.completed_ids_json))
+            failed_ids = set(_load_id_list(job.failed_ids_json or "[]"))
+            done_ids = completed_ids | failed_ids  # Both completed and failed are "done"
             remaining = [i for i in all_ids if i not in done_ids]
             if not remaining:
                 job.status = "completed"
@@ -751,6 +759,9 @@ def resume_pipeline_job(job_id: int) -> tuple[bool, str]:
                 return False, f"Job #{job_id} already finished all leads."
             if job_id in _active_pipeline_ids and _pipeline_signals.get(job_id) == "run":
                 return False, f"Job #{job_id} is already running."
+            # Clear failed_ids so they can be retried on resume
+            job.failed_ids_json = "[]"
+            job.failed_count = 0
             job.status = "queued"
             job.error = ""
             job.finished_at = None
