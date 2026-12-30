@@ -31,6 +31,12 @@
         <label>Leads per campaign
           <input type="number" name="target_count" value="20" min="1" required>
         </label>
+        <label>Scraper source
+          <select name="source" id="campaign-source">
+            <option value="serper" selected>Serper API</option>
+            <option value="google_maps_browser">Google Maps Browser</option>
+          </select>
+        </label>
         <button type="submit">Run selected on Google Maps</button>
       </div>
       {% for c in campaigns %}
@@ -65,6 +71,7 @@
     {% for c in campaigns %}
     <form id="run-{{ c.id }}" method="post" action="/campaigns/{{ c.id }}/run" style="display:none">
       <input type="hidden" name="target_count" value="20">
+      <input type="hidden" name="source" value="serper">
     </form>
     <form id="ai-{{ c.id }}" method="post" action="/pipeline/run" style="display:none">
       <input type="hidden" name="mode" value="full">
@@ -81,6 +88,14 @@
 </div>
 <script>
 const selectAll = document.getElementById('select-all');
+const campaignSource = document.getElementById('campaign-source');
+document.querySelectorAll('button[form^="run-"]').forEach(button => {
+  button.addEventListener('click', () => {
+    const runForm = document.getElementById(button.getAttribute('form'));
+    const sourceField = runForm && runForm.querySelector('[name="source"]');
+    if (sourceField && campaignSource) sourceField.value = campaignSource.value;
+  });
+});
 if (selectAll) {
   selectAll.addEventListener('change', () => {
     document.querySelectorAll('.camp-cb').forEach(cb => cb.checked = selectAll.checked);

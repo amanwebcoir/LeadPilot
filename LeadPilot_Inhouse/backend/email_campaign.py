@@ -16,6 +16,7 @@ from sqlalchemy.exc import IntegrityError
 
 from backend.db import Session, Lead
 from backend.email_models import EmailCampaign, EmailQueue, EmailLog
+from backend.services_tracking.lead_quality import normalize_email
 
 def _utcnow() -> datetime:
     """Get current UTC datetime without tzinfo (for SQLAlchemy compatibility)."""
@@ -107,7 +108,8 @@ def schedule_campaign(
             no_email_count = 0
             duplicate_count = 0
             for lead in leads:
-                if not lead.email:
+                recipient_email = normalize_email(lead.email)
+                if not recipient_email:
                     no_email_count += 1
                     continue  # Skip leads without email
 
@@ -117,7 +119,7 @@ def schedule_campaign(
                             EmailQueue(
                                 campaign_id=campaign_id,
                                 lead_id=lead.id,
-                                recipient_email=lead.email,
+                                recipient_email=recipient_email,
                                 subject=campaign.subject,
                                 body=campaign.body,
                                 status="pending",

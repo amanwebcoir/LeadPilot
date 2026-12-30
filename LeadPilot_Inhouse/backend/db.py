@@ -138,11 +138,14 @@ class ScrapeJob(Base):
     campaign_id: Mapped[int] = mapped_column(ForeignKey("campaigns.id", ondelete="CASCADE"))
     query: Mapped[str] = mapped_column(String(300))
     target_count: Mapped[int] = mapped_column(Integer, default=20)
+    scraper_source: Mapped[str] = mapped_column(String(30), default="serper")
     status: Mapped[str] = mapped_column(String(30), default="queued")
     found_count: Mapped[int] = mapped_column(Integer, default=0)
     saved_count: Mapped[int] = mapped_column(Integer, default=0)
     skipped_count: Mapped[int] = mapped_column(Integer, default=0)
     error: Mapped[str] = mapped_column(Text, default="")
+    fallback_attempted: Mapped[bool] = mapped_column(Boolean, default=False)
+    fallback_reason: Mapped[str] = mapped_column(Text, default="")
     progress_json: Mapped[str] = mapped_column(Text, default="[]")
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     claim_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -342,6 +345,23 @@ def _run_schema_migrations() -> None:
                 "pipeline_jobs",
                 "failed_ids_json",
                 "ALTER TABLE pipeline_jobs ADD COLUMN failed_ids_json TEXT DEFAULT '[]'",
+            ),
+        ],
+        9: [
+            (
+                "scrape_jobs",
+                "scraper_source",
+                "ALTER TABLE scrape_jobs ADD COLUMN scraper_source VARCHAR(30) DEFAULT 'serper'",
+            ),
+            (
+                "scrape_jobs",
+                "fallback_attempted",
+                "ALTER TABLE scrape_jobs ADD COLUMN fallback_attempted BOOLEAN DEFAULT FALSE",
+            ),
+            (
+                "scrape_jobs",
+                "fallback_reason",
+                "ALTER TABLE scrape_jobs ADD COLUMN fallback_reason TEXT DEFAULT ''",
             ),
         ],
     }

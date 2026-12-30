@@ -1,7 +1,7 @@
 {% extends 'base.html' %}
 {% block content %}
 {% if not serper_ok %}
-<div class="alert">SERPER_API_KEY is missing in <code>.env</code>. Add your key and restart the server to scrape Google Maps.</div>
+<div class="alert">SERPER_API_KEY is missing in <code>.env</code>. Configure it to use Serper API. Google Maps Browser mode remains available.</div>
 {% endif %}
 
 <section class="panel">
@@ -47,7 +47,13 @@
       <label>Leads per campaign
         <input type="number" name="target_count" value="20" min="1" required>
       </label>
-      <button type="submit" {% if not serper_ok %}disabled{% endif %}>Launch Google Maps scrapers</button>
+      <label>Scraper source
+        <select name="source">
+          <option value="serper" selected>Serper API (browser fallback on transient errors)</option>
+          <option value="google_maps_browser">Google Maps Browser</option>
+        </select>
+      </label>
+      <button type="submit">Launch Google Maps scrapers</button>
     </div>
     <div class="tablewrap">
       <table>
@@ -98,7 +104,7 @@
           <td>{{ j.query }}</td>
           <td><span class="pill status-{{ j.status }}">{{ j.status|upper }}</span></td>
           <td>{{ j.saved_count }} saved / {{ j.target_count }} target{% if j.skipped_count %}<small>{{ j.skipped_count }} duplicates skipped</small>{% endif %}</td>
-          <td><small class="errtext">{{ j.error }}</small></td>
+            <td><small class="errtext">{{ j.error }}</small>{% if j.status in ('queued', 'running') %}<button type="button" class="smallbtn stop-job" data-job-id="{{ j.id }}">Stop</button>{% endif %}</td>
         </tr>
         {% else %}
         <tr><td colspan="6" class="empty">No Google Maps scrape jobs launched yet.</td></tr>
@@ -142,11 +148,18 @@ async function pollJobs() {
             <td>${esc(j.query)}</td>
             <td><span class="pill status-${esc(j.status)}">${esc(j.status.toUpperCase())}</span></td>
             <td>${j.saved_count} saved / ${j.target_count} target${j.skipped_count ? `<small>${j.skipped_count} duplicates skipped</small>` : ''}</td>
-            <td><small class="errtext">${esc(j.error)}</small></td>
+            <td><small class="errtext">${esc(j.error)}</small>${['queued','running'].includes(j.status) ? `<button type="button" class="smallbtn stop-job" data-job-id="${j.id}">Stop</button>` : ''}</td>
           </tr>
         `).join('');
       }
     }
+    document.querySelectorAll('.stop-job').forEach(button => {
+      button.onclick = async () => {
+        button.disabled = true;
+        try { await fetch(`/api/jobs/${button.dataset.jobId}/stop`, {method: 'POST'}); }
+        finally { setTimeout(pollJobs, 300); }
+      };
+    });
     if (data.active_count > 0) setTimeout(pollJobs, 2500);
   } catch (e) {}
 }

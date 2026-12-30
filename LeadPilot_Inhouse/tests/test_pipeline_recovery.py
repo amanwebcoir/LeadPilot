@@ -93,7 +93,7 @@ def test_scrape_recovery_preserves_completed_leads_and_dedupes_replayed_pages(
         scrape.claim_token = None
         session.commit()
 
-    def fake_scrape(query, limit, on_page):
+    def fake_scrape(query, limit, on_page, should_stop=None):
         on_page(
             [
                 {
@@ -120,8 +120,9 @@ def test_scrape_recovery_preserves_completed_leads_and_dedupes_replayed_pages(
                 },
             ]
         )
+        return []
 
-    monkeypatch.setattr(runner, "scrape_google_maps", fake_scrape)
+    monkeypatch.setattr("backend.scrapers.scraper_manager.scrape_google_maps_serper", fake_scrape)
     runner._execute_scrape_job(scrape_id)
 
     with Session() as session:
@@ -193,12 +194,13 @@ def test_concurrent_workers_cannot_process_the_same_scrape_job(recovery_records,
     finish = threading.Event()
     barrier = threading.Barrier(3)
 
-    def fake_scrape(query, limit, on_page):
+    def fake_scrape(query, limit, on_page, should_stop=None):
         called.append(True)
         started.set()
         assert finish.wait(timeout=5)
+        return []
 
-    monkeypatch.setattr(runner, "scrape_google_maps", fake_scrape)
+    monkeypatch.setattr("backend.scrapers.scraper_manager.scrape_google_maps_serper", fake_scrape)
 
     def execute():
         barrier.wait()

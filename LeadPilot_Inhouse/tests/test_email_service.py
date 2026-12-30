@@ -198,7 +198,7 @@ def test_outreach_queue_is_linked_to_lead_campaign_and_deduplicated(monkeypatch)
             lead = Lead(
                 campaign_id=campaign.id,
                 business_name="Queue mapping test lead",
-                email="queue-test@example.com",
+                email="queue-test@example.test",
             )
             s.add(lead)
             s.commit()
@@ -625,7 +625,7 @@ class TestEnvironmentSMTP:
         lead = Lead(
             campaign_id=source_campaign.id,
             business_name=f"Environment Queue Lead {suffix}",
-            email=f"{suffix}@example.com",
+            email=f"{suffix}@example.test",
         )
         test_session.add(lead)
         email_campaign = EmailCampaign(

@@ -18,6 +18,7 @@ from backend.db import Session, Lead, Campaign
 from backend.email_models import EmailCampaign, EmailQueue, EmailLog
 from backend.email_sender import get_next_eligible_sender, send_email_via_sender, mark_sender_cooldown
 from backend.email_queue import process_email, get_pending_campaign_emails
+from backend.services_tracking.lead_quality import normalize_email
 
 
 def _utcnow() -> datetime:
@@ -193,17 +194,16 @@ def create_email_campaign_from_leads(
                     skipped_count += 1
                     continue
                 
-                # Get lead email if not provided
-                if not recipient_email:
-                    lead = s.query(Lead).filter(Lead.id == lead_id).first()
-                    if not lead:
-                        skipped_count += 1
-                        continue
-                    if not lead.email:
-                        no_email_count += 1
-                        continue
-                    recipient_email = lead.email
-                elif not s.query(Lead.id).filter(Lead.id == lead_id).first():
+                lead = s.query(Lead).filter(Lead.id == lead_id).first()
+                if not lead:
+                    skipped_count += 1
+                    continue
+                lead_email = normalize_email(lead.email)
+                if not lead_email:
+                    no_email_count += 1
+                    continue
+                recipient_email = normalize_email(recipient_email) if recipient_email else lead_email
+                if not recipient_email or recipient_email != lead_email:
                     skipped_count += 1
                     continue
                 

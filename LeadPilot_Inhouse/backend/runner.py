@@ -1,4 +1,5 @@
 import json
+import json
 import os
 import secrets
 import threading
@@ -9,7 +10,7 @@ from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from backend.db import Campaign, IntelligenceReport, Lead, LeadQualityScore, PipelineJob, RejectedLead, ScrapeJob, Session
-from backend.services import audit_site, enrich_site, generate_outreach_email, scrape_google_maps
+from backend.services import audit_site, enrich_site, generate_outreach_email
 from backend.services_tracking.duplicate_detection import detect_duplicate_comprehensive
 from backend.services_tracking.lead_scoring import calculate_lead_score
 from backend.services_tracking.rejection_tracking import track_rejected_lead
@@ -28,6 +29,7 @@ PIPELINE_WORKERS = _worker_setting("LEADPILOT_PIPELINE_WORKERS", 2, 16)
 _scrape_executor = ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="gmaps-worker")
 _pipeline_executor = ThreadPoolExecutor(max_workers=PIPELINE_WORKERS, thread_name_prefix="pipeline-mgr")
 _lock = threading.Lock()
+_scrape_stop_events: dict[int, threading.Event] = {}
 
 # Maps pipeline_job_id -> "run" | "pause" | "stop"
 _pipeline_signals: dict[int, str] = {}
@@ -161,6 +163,8 @@ def resume_queued_jobs() -> None:
 
 
 def _execute_scrape_job(job_id: int) -> None:
+    with _lock:
+        stop_event = _scrape_stop_events.setdefault(job_id, threading.Event())
     now = _utcnow()
     claim_token = secrets.token_urlsafe(32)
     with Session() as s:
@@ -171,6 +175,9 @@ def _execute_scrape_job(job_id: int) -> None:
             .execution_options(synchronize_session=False)
         )
         if claimed.rowcount != 1:
+            s.rollback()
+            with _lock:
+                _scrape_stop_events.pop(job_id, None)
             return
         s.commit()
         job = s.get(ScrapeJob, job_id)
@@ -188,6 +195,8 @@ def _execute_scrape_job(job_id: int) -> None:
 
     def save_page(batch: list[dict]) -> None:
         nonlocal found_total, saved_total, skipped_total
+        if stop_event.is_set():
+            return
         rejections_to_track = []  # Phase 2: Collect rejections for later tracking
         
         with _lock:
@@ -207,23 +216,25 @@ def _execute_scrape_job(job_id: int) -> None:
                         continue
                     processed_keys.add(progress_key)
                     found_total += 1
-                    from backend.services_tracking.lead_quality import validate_lead_contact
+                    from backend.services_tracking.lead_quality import normalize_email, normalize_phone
 
-                    contact_check = validate_lead_contact(item.get("email"), item.get("phone"))
-                    if not contact_check["valid"]:
-                        # Phase 2: Collect rejection (track after transaction)
+                    # Contact availability affects outreach eligibility, not whether a
+                    # sufficiently identified business listing is a discovered lead.
+                    name = (item.get("business_name") or "").strip()
+                    address = (item.get("address") or "").strip()
+                    website = (item.get("website") or "").strip()
+                    if not name or not (pid or address or website):
                         rejections_to_track.append(({
                             "campaign_id": campaign_id,
                             "source_data": item,
-                            "rejection_reason": "Invalid or missing contact information",
-                            "rejection_category": "INVALID_CONTACT",
-                            "invalid_email": item.get("email") or None,
-                            "invalid_phone": item.get("phone") or None,
+                            "rejection_reason": "Business listing is missing identifying information",
+                            "rejection_category": "INCOMPLETE_LISTING",
                             "scrape_job_id": job_id,
                         }))
                         skipped_now += 1
                         continue
-                    item["phone"] = contact_check["phone"]
+                    item["email"] = normalize_email(item.get("email"))
+                    item["phone"] = normalize_phone(item.get("phone"))
                     
                     # Phase 2: Call detect_duplicate_comprehensive BEFORE insertion
                     # This uses all signals: place_id, name+address, email, phone, website
@@ -257,6 +268,7 @@ def _execute_scrape_job(job_id: int) -> None:
                                 campaign_id=campaign_id,
                                 business_name=item["business_name"],
                                 category=item["category"],
+                                email=item["email"],
                                 phone=item["phone"],
                                 website=item["website"],
                                 address=item["address"],
@@ -342,14 +354,37 @@ def _execute_scrape_job(job_id: int) -> None:
             track_rejected_lead(**rejection)
 
     try:
-        scrape_google_maps(query=query, limit=target, on_page=save_page)
+        # Import the scraper manager
+        from backend.scrapers.scraper_manager import run_discovery
+        
+        # Read scraper source from job
+        with Session() as s:
+            job = s.get(ScrapeJob, job_id)
+            scraper_source = job.scraper_source if job else "serper"
+        
+        # Run discovery using the scraper manager (supports fallback)
+        fetch_all = target is None or target <= 0
+        results, fallback_event = run_discovery(
+            query=query,
+            limit=None if fetch_all else target,
+            source=scraper_source,
+            on_page=save_page,
+            should_stop=stop_event.is_set,
+            job_id=job_id,
+            fetch_all=fetch_all,
+        )
+        
+        # Update job with results and fallback info
         with Session() as s:
             job = s.get(ScrapeJob, job_id)
             if job and job.claim_token == claim_token:
-                job.status = "completed"
+                job.status = "stopped" if stop_event.is_set() else "completed"
                 job.found_count = found_total
                 job.saved_count = saved_total
                 job.skipped_count = skipped_total
+                if fallback_event:
+                    job.fallback_attempted = True
+                    job.fallback_reason = str(fallback_event)
                 job.finished_at = _utcnow()
                 job.claimed_at = None
                 job.claim_token = None
@@ -358,18 +393,67 @@ def _execute_scrape_job(job_id: int) -> None:
         with Session() as s:
             job = s.get(ScrapeJob, job_id)
             if job and job.claim_token == claim_token:
-                job.status = "failed"
+                job.status = "stopped" if stop_event.is_set() else "failed"
                 job.found_count = found_total
                 job.saved_count = saved_total
                 job.skipped_count = skipped_total
-                job.error = f"{type(e).__name__}: scrape worker failed; inspect local server logs."
+                job.error = "" if stop_event.is_set() else f"{type(e).__name__}: scrape worker failed; inspect local server logs."
                 job.finished_at = _utcnow()
                 job.claimed_at = None
                 job.claim_token = None
                 s.commit()
+    finally:
+        with _lock:
+            _scrape_stop_events.pop(job_id, None)
 
 
-def launch_scrape_jobs(specs: list[tuple[int, str, int]]) -> tuple[list[int], list[str]]:
+def stop_scrape_job(job_id: int) -> tuple[bool, str]:
+    """Request that one queued or running scrape job stop safely."""
+    with Session() as s:
+        status = s.scalar(select(ScrapeJob.status).where(ScrapeJob.id == job_id))
+        if not status:
+            return False, "Scrape job not found."
+        if status in ("completed", "failed", "stopped"):
+            return False, f"Scrape job is already {status}."
+        if status == "queued":
+            stopped = s.execute(
+                update(ScrapeJob)
+                .where(ScrapeJob.id == job_id, ScrapeJob.status == "queued")
+                .values(status="stopped", finished_at=_utcnow())
+                .execution_options(synchronize_session=False)
+            )
+            if stopped.rowcount == 1:
+                s.commit()
+                return True, "Queued scrape job stopped."
+            status = s.scalar(select(ScrapeJob.status).where(ScrapeJob.id == job_id))
+            if status in (None, "completed", "failed", "stopped"):
+                return False, f"Scrape job is already {status or 'missing'}."
+        if status != "running":
+            return False, f"Scrape job cannot be stopped while {status}."
+    with _lock:
+        event = _scrape_stop_events.get(job_id)
+        if event is None:
+            event = threading.Event()
+            _scrape_stop_events[job_id] = event
+        event.set()
+    return True, "Stop requested. The worker will preserve saved leads and stop at its next checkpoint."
+
+
+def launch_scrape_jobs(specs: list[tuple[int, str, int]], source: str = "serper") -> tuple[list[int], list[str]]:
+    """
+    Launch scrape jobs for multiple campaigns.
+    
+    Args:
+        specs: List of (campaign_id, query, target_count) tuples
+        source: Scraper source - "serper" or "google_maps_browser" (default "serper")
+        
+    Returns:
+        Tuple of (launched_job_ids, skipped_messages)
+    """
+    # Validate source
+    if source not in ("serper", "google_maps_browser"):
+        return [], [f"Invalid scraper source: {source}"]
+    
     launched: list[int] = []
     skipped: list[str] = []
 
@@ -400,6 +484,7 @@ def launch_scrape_jobs(specs: list[tuple[int, str, int]]) -> tuple[list[int], li
                     campaign_id=campaign_id,
                     query=q,
                     target_count=target,
+                    scraper_source=source,
                     status="queued",
                 )
                 s.add(job)

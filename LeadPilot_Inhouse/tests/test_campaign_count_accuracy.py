@@ -17,7 +17,7 @@ def _create_leads():
         session.add(source)
         session.flush()
         leads = [
-            Lead(campaign_id=source.id, business_name=f"Has email {suffix}", email=f"{suffix}@example.com"),
+            Lead(campaign_id=source.id, business_name=f"Has email {suffix}", email=f"{suffix}@example.test"),
             Lead(campaign_id=source.id, business_name=f"No email one {suffix}", email=""),
             Lead(campaign_id=source.id, business_name=f"No email two {suffix}", email=""),
         ]

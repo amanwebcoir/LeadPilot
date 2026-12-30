@@ -14,6 +14,9 @@ os.environ.pop("LEADPILOT_TESTING_AUTH_BYPASS", None)
 os.environ["DATABASE_URL"] = f"sqlite:///{_database_file.as_posix()}"
 os.environ["LEADPILOT_ENCRYPTION_KEY"] = Fernet.generate_key().decode("ascii")
 
+# Configure pytest-asyncio
+pytest_plugins = ("pytest_asyncio",)
+
 
 def pytest_configure():
     from backend.db import initialize_database
@@ -26,3 +29,4 @@ def pytest_sessionfinish(session, exitstatus):
     if db_module is not None:
         db_module.engine.dispose()
     _test_data._finalizer.detach()
+

@@ -322,7 +322,7 @@ class TestDuplicateTracking:
 class TestPipelineIntegration:
     """Test integration with runner.py pipeline."""
 
-    @patch("backend.runner.scrape_google_maps")
+    @patch("backend.scrapers.scraper_manager.scrape_google_maps_serper")
     def test_save_page_calls_duplicate_detection(self, mock_scrape, test_campaign):
         """save_page() should call detect_duplicate_comprehensive() before insertion."""
         from backend.runner import _execute_scrape_job
@@ -349,7 +349,7 @@ class TestPipelineIntegration:
             initial_lead_id = initial_lead.id
 
         # Setup mock to return same lead as duplicate
-        def mock_scrape_function(query, limit, on_page):
+        def mock_scrape_function(query, limit, on_page, should_stop=None):
             # Simulate scraping and finding the same lead again
             batch = [{
                 "business_name": "Tech Solutions Inc",
@@ -363,6 +363,7 @@ class TestPipelineIntegration:
                 "place_id": "ChIJ_tech_123",
             }]
             on_page(batch)
+            return batch
 
         mock_scrape.side_effect = mock_scrape_function
 
@@ -399,7 +400,7 @@ class TestPipelineIntegration:
             assert len(rejections) > 0
             assert rejections[0].rejection_category == "DUPLICATE"
 
-    @patch("backend.runner.scrape_google_maps")
+    @patch("backend.scrapers.scraper_manager.scrape_google_maps_serper")
     def test_save_page_detects_duplicate_by_multiple_signals(self, mock_scrape, test_campaign):
         """save_page() should detect duplicates using all signals: place_id, name+address, etc."""
         from backend.runner import _execute_scrape_job
@@ -424,7 +425,7 @@ class TestPipelineIntegration:
             s.commit()
 
         # Scrape returns lead with slightly different data but same signals
-        def mock_scrape_function(query, limit, on_page):
+        def mock_scrape_function(query, limit, on_page, should_stop=None):
             # Same business but different capitalization/formatting
             batch = [{
                 "business_name": "MARKETING PRO AGENCY",  # Different case
@@ -438,6 +439,7 @@ class TestPipelineIntegration:
                 "place_id": "ChIJ_market_456",  # Same place ID
             }]
             on_page(batch)
+            return batch
 
         mock_scrape.side_effect = mock_scrape_function
 
@@ -460,7 +462,7 @@ class TestPipelineIntegration:
             assert job.saved_count == 0  # Detected as duplicate
             assert job.skipped_count == 1
 
-    @patch("backend.runner.scrape_google_maps")
+    @patch("backend.scrapers.scraper_manager.scrape_google_maps_serper")
     def test_repeated_scraping_prevents_duplicates(self, mock_scrape, test_campaign):
         """Repeated scraping of same query should not create duplicate leads."""
         from backend.runner import _execute_scrape_job
@@ -490,8 +492,9 @@ class TestPipelineIntegration:
             },
         ]
 
-        def mock_scrape_function(query, limit, on_page):
+        def mock_scrape_function(query, limit, on_page, should_stop=None):
             on_page(leads_data)
+            return leads_data
 
         mock_scrape.side_effect = mock_scrape_function
 
@@ -558,8 +561,8 @@ class TestPipelineIntegration:
 
         # Mock scrape to return different leads for each job
         def mock_scrape_factory(job_id):
-            def mock_scrape(query, limit, on_page):
-                on_page([{
+            def mock_scrape(query, limit, on_page, should_stop=None):
+                batch = [{
                     "business_name": f"Business {job_id}",
                     "category": "Test",
                     "email": f"contact{job_id}@test.com",
@@ -569,10 +572,12 @@ class TestPipelineIntegration:
                     "rating": 4.0,
                     "reviews": 10,
                     "place_id": f"ChIJ_job_{job_id}",
-                }])
+                }]
+                on_page(batch)
+                return batch
             return mock_scrape
 
-        with patch("backend.runner.scrape_google_maps") as mock_scrape:
+        with patch("backend.scrapers.scraper_manager.scrape_google_maps_serper") as mock_scrape:
             # Execute jobs concurrently
             with ThreadPoolExecutor(max_workers=3) as executor:
                 futures = []

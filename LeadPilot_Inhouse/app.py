@@ -56,6 +56,7 @@ from backend.runner import (
     resume_pipeline_job,
     resume_queued_jobs,
     save_intelligence_report,
+    stop_scrape_job,
     stop_pipeline_job,
 )
 from backend.services import (
@@ -241,6 +242,7 @@ def api_jobs():
                 "query": j.query,
                 "target_count": j.target_count,
                 "status": j.status,
+                "scraper_source": j.scraper_source,
                 "found_count": j.found_count,
                 "saved_count": j.saved_count,
                 "skipped_count": j.skipped_count,
@@ -255,6 +257,12 @@ def api_jobs():
             s.execute(select(Lead.campaign_id, func.count(Lead.id)).group_by(Lead.campaign_id)).all()
         )
         return {"jobs": payload, "active_count": active, "campaign_counts": counts, "max_workers": MAX_WORKERS}
+
+
+@app.post("/api/jobs/{job_id}/stop", response_class=JSONResponse)
+def api_stop_scrape_job(job_id: int):
+    ok, message = stop_scrape_job(job_id)
+    return JSONResponse({"ok": ok, "message": message}, status_code=200 if ok else 409)
 
 
 @app.get("/api/operations", response_class=JSONResponse)
@@ -457,13 +465,22 @@ def create_campaign(
 
 
 @app.post("/campaigns/{cid}/run")
-def run_single_campaign(cid: int, target_count: int = Form(20), query: str = Form("")):
+def run_single_campaign(
+    cid: int,
+    target_count: int = Form(20),
+    query: str = Form(""),
+    source: str = Form("serper"),
+):
+    if source not in ("serper", "google_maps_browser"):
+        return redirect_with("/campaigns", error="Unsupported scraper source. Choose Serper API or Google Maps Browser.")
+    if source == "serper" and not (os.getenv("SERPER_API_KEY") or "").strip():
+        return redirect_with("/campaigns", error="SERPER_API_KEY is missing; choose Google Maps Browser or configure Serper.")
     with db() as s:
         camp = s.get(Campaign, cid)
         if not camp:
             return redirect_with("/campaigns", error="Campaign not found.")
         q = query.strip() or build_maps_query(camp.name, camp.category, camp.location)
-    launched, skipped = launch_scrape_jobs([(cid, q, target_count)])
+    launched, skipped = launch_scrape_jobs([(cid, q, target_count)], source=source)
     if launched:
         msg = f'Google Maps scrape started for "{camp.name}" (target {target_count} leads).'
         return redirect_with("/campaigns", msg=msg)
@@ -513,6 +530,9 @@ def sources(request: Request):
 @app.post("/sources/scrape")
 async def scrape_multiple(request: Request):
     form = await request.form()
+    source = str(form.get("source") or "serper").strip()
+    if source not in ("serper", "google_maps_browser"):
+        return redirect_with("/sources", error="Unsupported scraper source. Choose Serper API or Google Maps Browser.")
     raw_ids = form.getlist("campaign_ids")
     redirect_to = str(form.get("redirect_to") or "/sources")
     if redirect_to not in ("/sources", "/campaigns"):
@@ -537,7 +557,7 @@ async def scrape_multiple(request: Request):
     if not campaign_ids:
         return redirect_with(redirect_to, error="Select at least one campaign to scrape from Google Maps.")
 
-    if not (os.getenv("SERPER_API_KEY") or "").strip():
+    if source == "serper" and not (os.getenv("SERPER_API_KEY") or "").strip():
         return redirect_with(redirect_to, error="SERPER_API_KEY missing in .env. Add it and restart the server.")
 
     specs: list[tuple[int, str, int]] = []
@@ -553,7 +573,7 @@ async def scrape_multiple(request: Request):
     if not specs:
         return redirect_with(redirect_to, error="No valid campaigns found.")
 
-    launched, skipped = launch_scrape_jobs(specs)
+    launched, skipped = launch_scrape_jobs(specs, source=source)
     parts = []
     if launched:
         parts.append(

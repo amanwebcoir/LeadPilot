@@ -832,3 +832,112 @@ def generate_outreach_email(
     if call_to_action and call_to_action.casefold() not in body.casefold():
         body = f"{body}\n\n{call_to_action}"
     return True, draft.subject or f"Quick idea for {business_name}", body
+
+
+# Backward-compatible wrapper for existing imports
+# Maps the old scrape_google_maps() call to the new modularized Serper scraper
+def _get_scrape_google_maps_impl():
+    """Return the scrape_google_maps implementation, handling module migration."""
+    try:
+        from backend.scrapers.serper_scraper import scrape_google_maps_serper, SerperTransientError
+        return scrape_google_maps_serper
+    except ImportError:
+        # Fallback to inline implementation if scrapers module not available
+        return _scrape_google_maps_inline
+
+
+def _scrape_google_maps_inline(
+    query: str,
+    limit: int = 20,
+    on_page: Callable[[list[dict]], None] | None = None,
+) -> list[dict]:
+    """
+    Inline fallback implementation of scrape_google_maps.
+    Used only if scrapers module is not available.
+    """
+    key = (os.getenv("SERPER_API_KEY") or "").strip()
+    if not key:
+        raise ValueError("SERPER_API_KEY missing in .env. Add it and restart the server.")
+    query = (query or "").strip()
+    if not query:
+        raise ValueError("Google Maps search query is required.")
+
+    target = int(limit)
+    if target < 1:
+        raise ValueError("Lead target must be a positive integer.")
+    max_pages = max(1, (target + 19) // 20 + 1)
+    headers = {"X-API-KEY": key, "Content-Type": "application/json"}
+
+    seen: set[str] = set()
+    collected: list[dict] = []
+    ll = ""
+
+    for page_num in range(1, max_pages + 1):
+        if len(collected) >= target:
+            break
+        payload: dict = {"q": query, "page": page_num}
+        if ll:
+            payload["ll"] = ll
+
+        resp = requests.post(SERPER_MAPS_URL, headers=headers, json=payload, timeout=30)
+        if resp.status_code == 401 or resp.status_code == 403:
+            raise ValueError("Invalid SERPER_API_KEY or unauthorized Serper Maps API request.")
+        resp.raise_for_status()
+        data = resp.json()
+
+        if page_num == 1:
+            ll = (data.get("ll") or "").strip()
+
+        raw_places = data.get("places") or []
+        if not raw_places:
+            break
+
+        page_batch: list[dict] = []
+        for raw in raw_places:
+            item = _parse_place(raw)
+            if not item:
+                continue
+            dedupe_key = (
+                f"pid:{item['place_id']}"
+                if item["place_id"]
+                else f"na:{item['business_name'].lower()}|{item['address'].lower()}"
+            )
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+            collected.append(item)
+            page_batch.append(item)
+            if len(collected) >= target:
+                break
+
+        if page_batch and on_page:
+            on_page(page_batch)
+
+        if not page_batch:
+            break
+        if page_num == 1 and not ll:
+            break
+
+    return collected
+
+
+# Singleton cached reference to implementation
+_scrape_google_maps_impl = None
+
+def scrape_google_maps(
+    query: str,
+    limit: int = 20,
+    on_page: Callable[[list[dict]], None] | None = None,
+) -> list[dict]:
+    """
+    Backward-compatible wrapper for scrape_google_maps.
+    
+    Delegates to the new modularized Serper scraper in backend/scrapers/serper_scraper.py.
+    Falls back to inline implementation if the module is not available.
+    
+    Preserves the exact signature and behavior of the original function.
+    """
+    global _scrape_google_maps_impl
+    if _scrape_google_maps_impl is None:
+        _scrape_google_maps_impl = _get_scrape_google_maps_impl()
+    return _scrape_google_maps_impl(query=query, limit=limit, on_page=on_page)

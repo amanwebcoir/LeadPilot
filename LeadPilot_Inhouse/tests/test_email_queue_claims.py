@@ -37,7 +37,7 @@ def queue_item():
         lead = Lead(
             campaign_id=source_campaign.id,
             business_name=f"Claim Lead {suffix}",
-            email=f"{suffix}@example.com",
+            email=f"{suffix}@example.test",
         )
         session.add(lead)
         email_campaign = EmailCampaign(

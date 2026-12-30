@@ -388,6 +388,7 @@ def test_rejected_reply_is_suppressed_and_do_not_contact_queue_is_cancelled(monk
         with Session() as session:
             lead = session.get(Lead, lead_id)
             lead.status = "NEW"
+            lead.email = rejected_recipient
             rejected_campaign = EmailCampaign(
                 name=f"Rejected {suffix}",
                 status="running",

@@ -122,7 +122,7 @@ assert {'claimed_from_status', 'send_started_at', 'quota_deferred_from_status'} 
 assert {'sender_key', 'is_paused', 'resumed_at'} <= pause_columns
 assert 'smtp_quota_pauses' in tables
 assert row == (7, 'Existing campaign', 'paused')
-assert versions == [1, 2, 3, 4, 5, 6, 7, 8]
+assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9]
 """,
             ],
             cwd=PROJECT_ROOT,
@@ -144,7 +144,67 @@ assert versions == [1, 2, 3, 4, 5, 6, 7, 8]
         finally:
             connection.close()
         assert row == (7, "Existing campaign", "paused", 4, 2)
-        assert migration_versions == [(1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,)]
+        assert migration_versions == [(1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,), (9,)]
+
+
+def test_legacy_scrape_jobs_migrate_additively_and_remain_readable():
+    with tempfile.TemporaryDirectory(prefix="leadpilot-legacy-scrape-jobs-") as directory:
+        database_path = Path(directory) / "legacy-scrape.sqlite"
+        connection = sqlite3.connect(database_path)
+        try:
+            connection.execute("CREATE TABLE campaigns (id INTEGER PRIMARY KEY, name VARCHAR(180) NOT NULL UNIQUE)")
+            connection.execute("INSERT INTO campaigns (id, name) VALUES (4, 'Legacy campaign')")
+            connection.execute(
+                "CREATE TABLE scrape_jobs ("
+                "id INTEGER PRIMARY KEY, campaign_id INTEGER NOT NULL, query VARCHAR(300) NOT NULL, "
+                "target_count INTEGER DEFAULT 20, status VARCHAR(30) DEFAULT 'queued', "
+                "found_count INTEGER DEFAULT 0, saved_count INTEGER DEFAULT 0, "
+                "skipped_count INTEGER DEFAULT 0, error TEXT DEFAULT '', progress_json TEXT DEFAULT '[]', "
+                "claimed_at DATETIME, claim_token VARCHAR(64), created_at DATETIME, "
+                "started_at DATETIME, finished_at DATETIME)"
+            )
+            connection.execute(
+                "INSERT INTO scrape_jobs (id, campaign_id, query, target_count, status, found_count, saved_count) "
+                "VALUES (12, 4, 'Dentists in Pune', 17, 'completed', 8, 6)"
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        script = """
+from sqlalchemy import inspect
+from backend.db import Session, ScrapeJob, engine, initialize_database
+initialize_database()
+expected = {'scraper_source', 'fallback_attempted', 'fallback_reason'}
+assert expected <= {column['name'] for column in inspect(engine).get_columns('scrape_jobs')}
+with Session() as session:
+    job = session.get(ScrapeJob, 12)
+    assert job is not None
+    assert (job.campaign_id, job.query, job.status, job.found_count, job.saved_count) == (4, 'Dentists in Pune', 'completed', 8, 6)
+    assert (job.scraper_source, job.fallback_attempted, job.fallback_reason) == ('serper', False, '')
+initialize_database()
+with Session() as session:
+    job = session.get(ScrapeJob, 12)
+    assert job is not None and job.query == 'Dentists in Pune'
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=PROJECT_ROOT,
+            env=_subprocess_env(database_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+
+        connection = sqlite3.connect(database_path)
+        try:
+            row = connection.execute(
+                "SELECT id, campaign_id, query, status, found_count, saved_count FROM scrape_jobs WHERE id=12"
+            ).fetchone()
+        finally:
+            connection.close()
+        assert row == (12, 4, "Dentists in Pune", "completed", 8, 6)
 
 
 def test_duplicate_queue_migration_fails_without_deleting_existing_rows():

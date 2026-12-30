@@ -33,6 +33,7 @@ from backend.email_sender import (
 )
 from backend.email_service import _utcnow
 from backend.services_tracking.contact_safety import is_do_not_contact_status
+from backend.services_tracking.lead_quality import normalize_email
 
 _PROCESSING_LOCK_TIMEOUT = timedelta(minutes=15)
 logger = logging.getLogger(__name__)
@@ -460,6 +461,35 @@ def process_email(email_data: dict) -> Tuple[bool, str]:
                 )
                 s.commit()
         return False, suppression_message
+
+    # Defense in depth for legacy queue rows and retries: malformed recipients
+    # are cancelled before sender selection or SMTP access.
+    normalized_recipient = normalize_email(recipient_email)
+    with Session() as s:
+        lead = s.get(Lead, lead_id)
+        lead_email = normalize_email(lead.email if lead else "")
+    if not normalized_recipient or normalized_recipient != lead_email:
+        with Session() as s:
+            queue = s.get(EmailQueue, email_id)
+            if _owns_claim(queue, claim_token):
+                queue.status = "cancelled"
+                queue.sender_id = None
+                _clear_claim(queue)
+                campaign = s.get(EmailCampaign, campaign_id)
+                if campaign:
+                    campaign.queued_count = max(0, campaign.queued_count - 1)
+                s.add(EmailLog(
+                    campaign_id=campaign_id,
+                    lead_id=lead_id,
+                    queue_id=email_id,
+                    recipient="",
+                    subject=subject,
+                    status="cancelled",
+                    attempt=attempt_count,
+                    error_message="Recipient email is missing, invalid, or does not match the lead.",
+                ))
+                s.commit()
+        return False, "Recipient email is missing, invalid, or does not match the lead; queue item cancelled."
 
     # Select sender via round-robin
     sender, err = get_next_eligible_sender()
